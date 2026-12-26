@@ -1,0 +1,19 @@
+{
+  "paused": false,
+  "pause_categories": [],
+  "blocked_rooms": [],
+  "out_of_order_rooms": [],
+  "blocked_floors": [],
+  "noisy_floors": [],
+  "elevator_working": true,
+  "force_step_free_bookings": [],
+  "pinned_assignments": {},
+  "force_clean_rooms": [],
+  "force_repair_rooms": [],
+  "queued_replies": [],
+  "room_attributes": {},
+  "booking_notes": {},
+  "max_cleaners": null,
+  "max_repairers": null,
+  "assign_lead_minutes": null
+}
