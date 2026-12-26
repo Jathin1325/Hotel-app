@@ -19,6 +19,7 @@ from hotel_runner.models import (
     SAFETY_MESSAGE_SLA_MIN,
     Booking,
     BookingStatus,
+    FloorCapRule,
     GuestMessage,
     HotelEvent,
     Notice,
@@ -65,6 +66,66 @@ _REPAIRABLE_PROBLEM_RE = re.compile(
     re.IGNORECASE,
 )
 _NOTICE_WITHIN_RE = re.compile(r"\bwithin\s+(\d{1,3})\s*(?:min|mins|minutes)\b", re.IGNORECASE)
+_LIFT_STOPS_AT_RE = re.compile(
+    r"\b(?:stops?\s+at|only\s+goes?\s+(?:up\s+)?to|only\s+serves?\s+(?:up\s+to\s+)?|"
+    r"goes?\s+no\s+higher\s+than|max(?:imum)?\s+floor|nothing\s+above)\s+"
+    r"(?:the\s+)?(?:floor\s*([1-4])|([1-4])(?:st|nd|rd|th)\s+floor)\b",
+    re.IGNORECASE,
+)
+_LIFT_CHILDREN_RE = re.compile(
+    r"\b(?:child|children|kid|kids|baby|babies|toddler|stroller|pushchair|buggy|family|families)\b",
+    re.IGNORECASE,
+)
+_CHILD_MENTION_RE = re.compile(
+    r"\b(?:baby|babies|infant|toddler|newborn|child|children|kid|kids|stroller|pushchair|buggy|crib|cot|"
+    r"with\s+(?:my|our)\s+(?:son|daughter))\b",
+    re.IGNORECASE,
+)
+_NEGATED_CHILD_RE = re.compile(
+    r"\b(?:no\s+(?:children|kids|baby|babies|stroller)|without\s+(?:children|kids|baby|babies)|adults?\s+only)\b",
+    re.IGNORECASE,
+)
+_COMMON_AREA_SAFETY_RE = re.compile(
+    r"\b(?:stairs|stairwell|staircase|corridor|hallway|lobby|reception|front\s+desk|"
+    r"lift|elevator|car\s*park|parking|outside|street|pavement|sidewalk|garden|pool|"
+    r"restaurant|breakfast\s+area|bar|lounge|gym)\b",
+    re.IGNORECASE,
+)
+_RESOLVED_ISSUE_RE = re.compile(
+    r"\b(?:is|are|was|it's|its|seems|working|running)\s+(?:now\s+)?"
+    r"(?:fine|good|ok|okay|sorted|fixed|resolved|working|back\s+to\s+normal)(?:\s+now)?\b|"
+    r"\bno\s+longer\s+(?:broken|leaking|cold|hot|noisy|an\s+issue)\b|"
+    r"\bfixed\s+now\b|\ball\s+good\s+now\b",
+    re.IGNORECASE,
+)
+_EARLY_MSG_RE = re.compile(
+    r"\b(?:early\s+check|arrive\s+early|check\s+in\s+early|coming\s+early|"
+    r"sooner\s+than\s+(?:planned|expected|booked|scheduled)|"
+    r"earlier\s+than\s+(?:planned|expected|booked|scheduled)|"
+    r"already\s+in\s+town|get\s+in(?:to\s+(?:the|my|our)\s+room)?\s+(?:sooner|earlier))\b",
+    re.IGNORECASE,
+)
+
+
+def _coerce_children(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return max(0, int(value.strip()))
+    return None
+
+
+def _has_active_repairable_issue(text: str) -> bool:
+    """Return True if any clause describes an active (unresolved) room defect."""
+    for clause in re.split(r"[.!?;]+", text or ""):
+        c = clause.strip()
+        if not c or _RESOLVED_ISSUE_RE.search(c):
+            continue
+        if _REPAIRABLE_PROBLEM_RE.search(c):
+            return True
+    return False
 
 
 def _truthy(value: Any) -> bool:
@@ -169,6 +230,7 @@ class StateStore:
         self.active_clean_jobs: dict[int, StaffJob] = {}
         self.active_repair_jobs: dict[int, StaffJob] = {}
         self.active_room_holds: dict[int, RoomHold] = {}
+        self.active_floor_caps: list[FloorCapRule] = []
         self.message_reported_broken_rooms: set[int] = set()
         self.cleaners_blocked_until: Optional[int] = None
         self.repairers_blocked_until: Optional[int] = None
@@ -213,6 +275,12 @@ class StateStore:
             if self.hotel_time >= hold.end_at:
                 completed.append(f"room_hold_expired:{room_num}")
                 del self.active_room_holds[room_num]
+
+        if self.active_floor_caps:
+            self.active_floor_caps = [
+                cap for cap in self.active_floor_caps
+                if cap.end_at is None or self.hotel_time < cap.end_at
+            ]
 
         if self.cleaners_blocked_until is not None and self.hotel_time >= self.cleaners_blocked_until:
             self.cleaners_blocked_until = None
@@ -381,6 +449,7 @@ class StateStore:
                 or row.get("accessible")
                 or row.get("wheelchair")
             )
+            children = _coerce_children(row.get("children"))
             comment = _extract_comment(row)
             assigned_room = coerce_room_number(row.get("room") or row.get("assigned_room"))
             snap_status = _normalize_booking_status(row.get("status") or row.get("state"))
@@ -398,6 +467,7 @@ class StateStore:
                     arrival_min=arrival_min if arrival_min is not None else self.hotel_time,
                     departure_min=departure_min,
                     step_free=step_free,
+                    children=children or 0,
                     comment=comment,
                     assigned_room=assigned_room,
                     status=snap_status or BookingStatus.EXPECTED,
@@ -419,6 +489,8 @@ class StateStore:
                     existing.room_type_confirmed = True
                 if vip:
                     existing.vip = True
+                if children is not None and children > existing.children:
+                    existing.children = children
                 if step_free and not existing.step_free:
                     existing.step_free = True
                     existing.constraints.requires_step_free = True
@@ -859,6 +931,7 @@ class StateStore:
 
         arrival = parse_hotel_time(d.get("arrival") or d.get("arrival_time") or d.get("check_in"))
         departure = parse_hotel_time(d.get("departure") or d.get("departure_time") or d.get("check_out"))
+        children = _coerce_children(d.get("children"))
         room_type_raw = d.get("room_type") or d.get("type") or d.get("requested_type")
         room_num = coerce_room_number(d.get("room") or d.get("assigned_room"))
 
@@ -876,6 +949,7 @@ class StateStore:
                 arrival_min=arrival if arrival is not None else (event.hotel_time or self.hotel_time),
                 departure_min=departure,
                 step_free=step_free,
+                children=children or 0,
                 comment=comment,
                 assigned_room=room_num,
                 status=BookingStatus.CANCELLED if is_cancelled else (_normalize_booking_status(d.get("status")) or BookingStatus.EXPECTED),
@@ -896,6 +970,8 @@ class StateStore:
                 existing.departure_min = departure
             if step_free:
                 existing.step_free = True
+            if children is not None:
+                existing.children = children
             if comment:
                 existing.comment = comment
                 existing.constraints = constraints
@@ -1086,10 +1162,9 @@ class StateStore:
         bid = str(d.get("booking_id") or "").strip() or None
         room_num = coerce_room_number(d.get("room") or d.get("room_number"))
         # Prefer an explicit "room XXX" mentioned in the message text over the sender's assigned room.
-        if room_num is None:
-            explicit_match = _MSG_EXPLICIT_ROOM_RE.search(text)
-            if explicit_match:
-                room_num = int(explicit_match.group(1))
+        explicit_room_match = _MSG_EXPLICIT_ROOM_RE.search(text)
+        if room_num is None and explicit_room_match:
+            room_num = int(explicit_room_match.group(1))
         # Otherwise resolve the sender's room from booking or occupancy.
         if room_num is None and bid:
             if bid in self.bookings and self.bookings[bid].assigned_room is not None:
@@ -1105,8 +1180,12 @@ class StateStore:
         if sla_deadline is None:
             sla_deadline = t + (SAFETY_MESSAGE_SLA_MIN if safety_risk else MESSAGE_SLA_MIN)
 
-        # Auto-flag broken rooms reported via guest messages so repairs get dispatched within 2h!
-        if room_num is not None and (safety_risk or _REPAIRABLE_PROBLEM_RE.search(text)):
+        # Auto-flag broken rooms only for active room defects (not resolved issues like
+        # "heating is fine now" and not common-area incidents like "slipped on the wet stairs").
+        has_active_defect = _has_active_repairable_issue(text)
+        is_common_area_incident = bool(_COMMON_AREA_SAFETY_RE.search(text)) and explicit_room_match is None
+        should_flag_repair = has_active_defect or (safety_risk and not is_common_area_incident)
+        if room_num is not None and should_flag_repair:
             room = self._ensure_room(room_num)
             room.broken = True
             room.broken_since = room.broken_since or t
@@ -1115,12 +1194,14 @@ class StateStore:
             if safety_risk:
                 room.broken_safety = True
 
-        # Reflect early check-in / late arrival hints immediately in booking metadata.
+        # Reflect early check-in, late arrival, and child/baby hints immediately in booking metadata.
         lower = text.lower()
         if bid and bid in self.bookings:
             b = self.bookings[bid]
-            if any(p in lower for p in ("early check", "arrive early", "check in early", "coming early")):
+            if _EARLY_MSG_RE.search(text):
                 b.early_checkin_requested = True
+            if _CHILD_MENTION_RE.search(text) and not _NEGATED_CHILD_RE.search(text):
+                b.has_child_from_message = True
             if any(p in lower for p in ("late", "delayed", "flight delay", "arrive at")):
                 parsed_late = parse_hotel_time(text)
                 if parsed_late is not None and parsed_late > b.arrival_min:
@@ -1180,6 +1261,63 @@ class StateStore:
         )
         self.metrics.notices_received += 1
         self._register_room_holds_from_notice(nid, text, t, deadline)
+        self._register_floor_caps_from_notice(nid, text, t, deadline)
+
+    def _register_floor_caps_from_notice(
+        self,
+        notice_id: str,
+        text: str,
+        received_at: int,
+        deadline: Optional[int],
+    ) -> None:
+        """Automatically enforce lift-outage / partial-floor notices (e.g. lift stops at floor 2)."""
+        lower = text.lower()
+        if "lift" not in lower and "elevator" not in lower:
+            return
+
+        max_floor: Optional[int] = None
+        stop_match = _LIFT_STOPS_AT_RE.search(text)
+        if stop_match:
+            raw_fl = stop_match.group(1) or stop_match.group(2)
+            if raw_fl:
+                max_floor = int(raw_fl)
+        elif any(kw in lower for kw in ("out of order", "out of service", "broken", "not working", "stopped", "is down")):
+            max_floor = 1
+
+        if max_floor is None:
+            return
+
+        applies_to_children = bool(_LIFT_CHILDREN_RE.search(text))
+        applies_to_all = not applies_to_children and any(
+            kw in lower for kw in ("all guests", "every guest", "everyone", "no guest", "nobody")
+        )
+        if not applies_to_children and not applies_to_all:
+            # Default: affect guests with children (step_free guests are already locked to floor 1).
+            applies_to_children = True
+
+        # Only set an expiry when the notice specifies a bounded duration ("for X hours"),
+        # not when it says "fixed tomorrow" or "everyone who arrives later".
+        end_at: Optional[int] = None
+        if "tomorrow" not in lower and "arrives later" not in lower:
+            dm = _NOTICE_FOR_HOURS_RE.search(text)
+            if dm:
+                raw_num = dm.group(1).lower()
+                qty = _NUMBER_WORDS.get(raw_num, int(raw_num) if raw_num.isdigit() else 1)
+                unit = dm.group(2).lower()
+                duration_min = qty * 60 if unit.startswith("h") else qty
+                end_at = (deadline if deadline is not None else received_at) + duration_min
+
+        self.active_floor_caps.append(
+            FloorCapRule(
+                max_floor=max_floor,
+                applies_to_children=applies_to_children,
+                applies_to_all=applies_to_all,
+                deadline_min=deadline,
+                end_at=end_at,
+                source_notice_id=notice_id,
+                reason=text[:80],
+            )
+        )
 
     def _register_room_holds_from_notice(
         self,

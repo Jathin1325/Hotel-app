@@ -44,9 +44,13 @@ _PREFER_ROOM_RE = re.compile(
 _ONLY_ROOM_RE = re.compile(r"\b(?:only|must be|specifically)\s+room\s*([1-4]0[1-5])\b", re.IGNORECASE)
 
 _STEP_FREE_RE = re.compile(
-    r"\b(?:step[\s-]?free|wheelchair|no stairs|cannot do stairs|can't do stairs|"
-    r"cant do stairs|mobility|crutches|walker|accessible|disabled|bad knee|bad knees|"
-    r"elderly.*stairs|stairs.*difficult|broken leg|sprained ankle|stroller|pushchair|buggy|"
+    r"\b(?:step[\s-]?free|stair[\s-]?free|level\s+access|no\s+steps?|wheelchair|"
+    r"no\s+stairs|avoid\s+stairs|cannot\s+do\s+stairs|can't\s+do\s+stairs|cant\s+do\s+stairs|"
+    r"can(?:'|no)?t\s+manage\s+(?:a\s+single\s+|any\s+)?steps?|can(?:'|no)?t\s+climb|"
+    r"struggle(?:s)?\s+with\s+stairs|mobility|crutches|walker|accessible|disabled|"
+    r"bad\s+knees?|knee\s+surgery|hip\s+replacement|broken\s+leg|sprained\s+ankle|"
+    r"elderly.*stairs|stairs.*difficult|stroller|pushchair|buggy|"
+    r"ground\s+level\s+only|first\s+level\s+only|"
     r"zimmer\s+im\s+erdgeschoss|silla\s+de\s+ruedas|fauteuil\s+roulant|sedia\s+a\s+rotelle)\b",
     re.IGNORECASE,
 )
@@ -55,7 +59,9 @@ _HIGH_FLOOR_RE = re.compile(r"\b(?:high(?:er)?\s+floor|upper\s+floor|top\s+floor
 _LOW_FLOOR_RE = re.compile(r"\b(?:low(?:er)?\s+floor|bottom\s+floor|ground\s+floor)\b", re.IGNORECASE)
 _QUIET_RE = re.compile(
     r"\b(?:quiet|peaceful|silent|light sleeper|noise[\s-]?sensitive|away from noise|no noise|calm|"
-    r"street noise|noise keeps (?:me|us)|keeps (?:me|us) awake)\b",
+    r"street noise|noise keeps (?:me|us)|keeps (?:me|us) awake|"
+    r"(?:bins|buses|traffic|road|street|trucks?|lorries).*(?:woke|wake|loud|noise)|"
+    r"woke\s+(?:us|me)\s+(?:up|at)|away\s+from\s+the\s+(?:street|road|bins|buses|traffic))\b",
     re.IGNORECASE,
 )
 _FLOOR_OR_HIGHER_RE = re.compile(
@@ -73,7 +79,24 @@ _FAMILY_HINT_RE = re.compile(r"\b(?:crib|cot|baby|toddler|infant|extra bed|rolla
 _UPGRADE_REQUIRED_RE = re.compile(
     r"\b(?:bigger\s+(?:bed|room)|larger\s+(?:bed|room)|more\s+space|upgrade\s+(?:me|us|my\s+room|to)|"
     r"is\s+joining\s+(?:me|us)|are\s+joining\s+(?:me|us)|extra\s+(?:guest|person|adult)|"
-    r"(?:one|two)\s+more\s+(?:person|people|guest|guests)|bigger\s+than\s+i\s+booked)\b",
+    r"(?:one|two)\s+more\s+(?:person|people|guest|guests)|bigger\s+than\s+i\s+booked|"
+    r"booked\s+for\s+(?:one|1)\b.*(?:partner|wife|husband|friend|sister|brother|someone|colleague|plus\s*one|two|2)|"
+    r"(?:partner|wife|husband|friend|sister|brother|colleague|fianc[eé]e?|boyfriend|girlfriend)\b.*"
+    r"(?:coming|joining|got\s+the\s+days?\s+off|days?\s+off\s+too|with\s+me|along)|"
+    r"room\s+for\s+(?:two|2|three|3)|need\s+(?:space|room|a\s+bed)\s+for\s+(?:two|2|three|3)|"
+    r"now\s+(?:two|2)\s+of\s+us|two\s+people\s+now|instead\s+of\s+one|plus\s+one)\b",
+    re.IGNORECASE,
+)
+_TOP_HALF_RE = re.compile(
+    r"\b(?:top\s+half|upper\s+half|(?:top|upper|highest)\s+two\s+(?:floors?|levels?)|"
+    r"two\s+(?:top|upper|highest)\s+(?:floors?|levels?)|(?:floors?|levels?)\s*3\s*(?:or|and|-|to)\s*4|"
+    r"as\s+high\s+(?:up\s+)?as\s+possible)\b",
+    re.IGNORECASE,
+)
+_BOTTOM_HALF_RE = re.compile(
+    r"\b(?:bottom\s+half|lower\s+half|(?:bottom|lower|lowest)\s+two\s+(?:floors?|levels?)|"
+    r"two\s+(?:bottom|lower|lowest)\s+(?:floors?|levels?)|(?:floors?|levels?)\s*1\s*(?:or|and|-|to)\s*2|"
+    r"stay\s+(?:low|down\s+low)|not\s+too\s+high|no\s+high\s+floors?)\b",
     re.IGNORECASE,
 )
 _HIGHER_THAN_RE = re.compile(
@@ -90,7 +113,12 @@ _NO_LOWER_THAN_RE = re.compile(
     r"(?:the\s+)?(?:floor\s*(\d)|(\d)(?:st|nd|rd|th)\s+floor|(ground|first|second|third|fourth|top)\s+floor)\b",
     re.IGNORECASE,
 )
-_HEIGHTS_FEAR_RE = re.compile(r"\b(?:scared\s+of\s+heights|afraid\s+of\s+heights|fear\s+of\s+heights|vertigo|acrophobia)\b", re.IGNORECASE)
+_HEIGHTS_FEAR_RE = re.compile(
+    r"\b(?:scared\s+of\s+heights|afraid\s+of\s+heights|fear\s+of\s+heights|hate(?:s)?\s+heights|"
+    r"vertigo|acrophobia|panics?\s+when\s+(?:he|she|they|i)\s+look(?:s)?\s+down|"
+    r"dizzy\s+(?:up\s+high|looking\s+down))\b",
+    re.IGNORECASE,
+)
 _HARD_INTENT_RE = re.compile(r"\b(?:must|need|require|required|cannot|can't|cant|only|strictly|allergic|medical|no\s+stairs|essential|nothing\s+above|nothing\s+below|no\s+higher|no\s+lower)\b", re.IGNORECASE)
 
 
@@ -163,6 +191,16 @@ def parse_booking_comment(comment: str) -> CommentConstraints:
             constraints.min_floor = max(constraints.min_floor or 1, fl)
             constraints.prefers_high_floor = True
             matched_any = True
+
+    if _TOP_HALF_RE.search(text):
+        constraints.min_floor = max(constraints.min_floor or 1, 3)
+        constraints.prefers_high_floor = True
+        matched_any = True
+
+    if _BOTTOM_HALF_RE.search(text):
+        constraints.max_floor = min(constraints.max_floor or 4, 2)
+        constraints.prefers_low_floor = True
+        matched_any = True
 
     if _HEIGHTS_FEAR_RE.search(text):
         constraints.prefers_low_floor = True
@@ -278,8 +316,16 @@ def parse_booking_comment(comment: str) -> CommentConstraints:
     ):
         constraints.unparsed_warnings.append(f"Hard-sounding comment may need review: {text}")
 
-    # Guarantee consistency: step_free always locks floor 1.
+    # Guarantee consistency: step_free always locks floor 1, and warn on contradictory bounds.
     if constraints.requires_step_free:
         constraints.required_floor = 1
+    if (
+        constraints.min_floor is not None
+        and constraints.max_floor is not None
+        and constraints.min_floor > constraints.max_floor
+    ):
+        constraints.unparsed_warnings.append(
+            f"Contradictory floor bounds (min_floor={constraints.min_floor} > max_floor={constraints.max_floor}) for: {text}"
+        )
 
     return constraints

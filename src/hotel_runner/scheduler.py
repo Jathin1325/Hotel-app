@@ -181,12 +181,26 @@ def _room_attrs(room: Room, overrides: OverridesConfig) -> set[str]:
     return attrs
 
 
+def _effective_max_floor_from_caps(booking: Booking, store: Optional[StateStore]) -> Optional[tuple[int, str]]:
+    if store is None or not store.active_floor_caps:
+        return None
+    best: Optional[tuple[int, str]] = None
+    for rule in store.active_floor_caps:
+        if rule.end_at is not None and store.hotel_time >= rule.end_at:
+            continue
+        if rule.applies_to(booking):
+            if best is None or rule.max_floor < best[0]:
+                best = (rule.max_floor, rule.reason or f"notice requires floor <= {rule.max_floor}")
+    return best
+
+
 def is_room_hard_suitable(
     booking: Booking,
     room: Room,
     overrides: OverridesConfig,
     *,
     allow_occupied_by_same: bool = False,
+    store: Optional[StateStore] = None,
 ) -> tuple[bool, str]:
     """Check all hard constraints for assigning ``booking`` to ``room``."""
     if not room.clean:
@@ -227,6 +241,9 @@ def is_room_hard_suitable(
         return False, f"comment requires floor >= {c.min_floor}"
     if c.max_floor is not None and room.floor > c.max_floor:
         return False, f"comment requires floor <= {c.max_floor}"
+    cap = _effective_max_floor_from_caps(booking, store)
+    if cap is not None and room.floor > cap[0]:
+        return False, f"notice requires floor <= {cap[0]}"
     if room.floor in c.avoid_floors:
         return False, f"comment avoids floor {room.floor}"
     if room.room in c.avoid_rooms:
@@ -471,10 +488,13 @@ class HotelScheduler:
                 continue
             hold = store.active_room_holds.get(room.room)
             hold_requires_vacate = hold is not None and hold.must_be_empty and now < hold.end_at
+            cap = _effective_max_floor_from_caps(b, store)
+            cap_requires_vacate = cap is not None and room.floor > cap[0]
             must_relocate = (
                 (self.relocate_on_safety_message and room.broken and room.broken_safety)
                 or room.out_of_order
                 or hold_requires_vacate
+                or cap_requires_vacate
                 or room.room in overrides.out_of_order_rooms
                 or room.floor in overrides.blocked_floors
                 or (b.step_free and room.floor != 1)
@@ -482,11 +502,12 @@ class HotelScheduler:
             )
             if must_relocate:
                 in_house_emergencies.append(b)
-                reason_txt = (
-                    f"notice requires room {room.room} empty"
-                    if hold_requires_vacate
-                    else "unsuitable/unsafe room"
-                )
+                if hold_requires_vacate:
+                    reason_txt = f"notice requires room {room.room} empty"
+                elif cap_requires_vacate and cap is not None:
+                    reason_txt = f"notice requires floor <= {cap[0]}"
+                else:
+                    reason_txt = "unsuitable/unsafe room"
                 plan.warnings.append(
                     f"In-house guest {b.booking_id} in room {room.room} requires relocation ({reason_txt})"
                 )
@@ -507,7 +528,7 @@ class HotelScheduler:
                     solver_bookings.append(b)
                     continue
                 if room is not None and room.room not in reserved_rooms:
-                    ok, _ = is_room_hard_suitable(b, room, overrides, allow_occupied_by_same=True)
+                    ok, _ = is_room_hard_suitable(b, room, overrides, allow_occupied_by_same=True, store=store)
                     if ok:
                         reserved_rooms.add(room.room)
                         handled_bookings.add(b.booking_id)
@@ -545,7 +566,7 @@ class HotelScheduler:
                 if (b.booking_id, r.room) in store.rejected_assignments:
                     row.append(None)
                     continue
-                ok, _ = is_room_hard_suitable(b, r, overrides, allow_occupied_by_same=b.is_active_in_house)
+                ok, _ = is_room_hard_suitable(b, r, overrides, allow_occupied_by_same=b.is_active_in_house, store=store)
                 if not ok:
                     row.append(None)
                 else:
@@ -566,7 +587,7 @@ class HotelScheduler:
         for b_idx, b in enumerate(solver_bookings):
             if b_idx not in matched and (b.status == BookingStatus.WAITING or b.is_active_in_house):
                 reasons = [
-                    f"{r.room}:{'rejected_409' if (b.booking_id, r.room) in store.rejected_assignments else is_room_hard_suitable(b, r, overrides, allow_occupied_by_same=b.is_active_in_house)[1]}"
+                    f"{r.room}:{'rejected_409' if (b.booking_id, r.room) in store.rejected_assignments else is_room_hard_suitable(b, r, overrides, allow_occupied_by_same=b.is_active_in_house, store=store)[1]}"
                     for r in candidate_rooms
                 ]
                 plan.warnings.append(
@@ -593,8 +614,12 @@ class HotelScheduler:
             reasons: list[str] = []
             if b.is_active_in_house:
                 prev_hold = store.active_room_holds.get(b.assigned_room) if b.assigned_room is not None else None
+                prev_cap = _effective_max_floor_from_caps(b, store)
+                prev_room = store.rooms.get(b.assigned_room) if b.assigned_room is not None else None
                 if prev_hold is not None and prev_hold.must_be_empty and now < prev_hold.end_at:
                     reasons.append(f"notice relocation (room {b.assigned_room} held until {prev_hold.end_at // 60:02d}:{prev_hold.end_at % 60:02d})")
+                elif prev_cap is not None and prev_room is not None and prev_room.floor > prev_cap[0]:
+                    reasons.append(f"notice relocation (floor <= {prev_cap[0]})")
                 else:
                     reasons.append("emergency relocation from unsafe/unsuitable room")
             elif b.status == BookingStatus.WAITING:

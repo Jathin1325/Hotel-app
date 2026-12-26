@@ -61,6 +61,22 @@ _REFUND_POLICY_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_OTHER_HOTEL_REFUND_RE = re.compile(
+    r"\b(?:refund\s+from\s+(?:my|our|the)\s+(?:last|previous|other|old)\s+hotel|"
+    r"not\s+a\s+complaint\b.*\brefund|"
+    r"already\s+(?:got|received)\s+(?:my|our|the)\s+refund|"
+    r"refund\s+came\s+through)\b",
+    re.IGNORECASE,
+)
+
+_RESOLVED_ISSUE_RE = re.compile(
+    r"\b(?:is|are|was|it's|its|seems|working|running)\s+(?:now\s+)?"
+    r"(?:fine|good|ok|okay|sorted|fixed|resolved|working|back\s+to\s+normal)(?:\s+now)?\b|"
+    r"\bno\s+longer\s+(?:broken|leaking|cold|hot|noisy|an\s+issue)\b|"
+    r"\bfixed\s+now\b|\ball\s+good\s+now\b",
+    re.IGNORECASE,
+)
+
 _ROOM_PROBLEM_RE = re.compile(
     r"\b(?:broken|not\s+working|doesn(?:'|o)?t\s+work|stopped\s+working|won(?:'|o)?t\s+(?:turn|work|flush|lock|close|open)|"
     r"leak(?:s|ing|y)?|dripping|no\s+hot\s+water|cold\s+water\s+only|shower|toilet|sink|drain|clogged|"
@@ -75,6 +91,7 @@ _ROOM_PROBLEM_RE = re.compile(
 
 _NOISE_RE = re.compile(
     r"\b(?:noise|noisy|loud|loudly|music|party|banging|shouting|yelling|barking|"
+    r"keep\s+it\s+down|keep\s+the\s+noise\s+down|pipe\s+down|being\s+loud|making\s+(?:a\s+lot\s+of\s+)?noise|"
     r"construction|drill(?:ing)?|hammer(?:ing)?|thump(?:ing)?|bass|wall(?:s)?\s+thin|"
     r"can(?:'|o)?t\s+sleep|kept\s+(?:me|us)\s+awake|disturb(?:ing|ed)?|quiet|"
     r"ruido|ruidoso|bruit|lärm|rumore)\b",
@@ -89,9 +106,11 @@ _LATE_ARRIVAL_RE = re.compile(
 )
 
 _EARLY_CHECKIN_RE = re.compile(
-    r"\b(?:early\s+check[\s-]?in|check[\s-]?in\s+early|arrive\s+early|arriving\s+early|"
-    r"earlier\s+than\s+(?:planned|booked|scheduled|\d)|drop\s+(?:off\s+)?(?:bags|luggage)\s+early|"
-    r"room\s+ready\s+early|can\s+(?:i|we)\s+get\s+(?:the\s+)?room\s+(?:early|before)|before\s+check[\s-]?in)\b",
+    r"\b(?:early\s+check[\s-]?in|check[\s-]?in\s+(?:early|sooner)|arrive\s+early|arriving\s+early|"
+    r"(?:earlier|sooner)\s+than\s+(?:planned|expected|booked|scheduled|\d)|"
+    r"already\s+in\s+town|drop\s+(?:off\s+)?(?:bags|luggage)\s+early|"
+    r"room\s+ready\s+early|get\s+in(?:to\s+(?:the|my|our)\s+room)?\s+(?:sooner|earlier)|"
+    r"can\s+(?:i|we)\s+get\s+(?:the\s+)?room\s+(?:early|before|sooner|earlier)|before\s+check[\s-]?in)\b",
     re.IGNORECASE,
 )
 
@@ -104,6 +123,9 @@ _LOST_PROPERTY_RE = re.compile(
 
 _INFO_QUESTION_RE = re.compile(
     r"\b(?:what\s+time|when\s+(?:is|does|do)|where\s+(?:is|can)|is\s+there|do\s+you\s+have|"
+    r"do\s+you\s+(?:take|accept)\s+(?:card|cash|cards)|"
+    r"is\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tonight|tomorrow|next\s+week)\s+(?:free|available)|"
+    r"(?:any|have)\s+availability|stay\s+longer|extend\s+(?:my|our)\s+stay|"
     r"how\s+(?:do|can|to|much)|will\s+someone\s+be\s+there|could\s+you\s+tell|can\s+you\s+confirm|"
     r"wi[\s-]?fi\s+password|checkout\s+time|check[\s-]?out\s+time|directions|luggage\s+storage)\b",
     re.IGNORECASE,
@@ -148,8 +170,14 @@ def classify_message(text: str) -> tuple[list[str], bool, bool]:
     safety_risk = bool(_SAFETY_RE.search(content))
     refund_demand = bool(_REFUND_DEMAND_RE.search(content)) or bool(_PROMPT_INJECTION_REFUND_RE.search(content))
     policy_only = bool(_REFUND_POLICY_ONLY_RE.search(content)) and not refund_demand
+    other_hotel_refund = bool(_OTHER_HOTEL_REFUND_RE.search(content)) and not refund_demand
 
-    if _ROOM_PROBLEM_RE.search(content):
+    has_active_room_problem = any(
+        _ROOM_PROBLEM_RE.search(clause)
+        for clause in re.split(r"[.!?;]+", content)
+        if clause.strip() and not _RESOLVED_ISSUE_RE.search(clause)
+    )
+    if has_active_room_problem:
         topics.append("room_problem")
     if _NOISE_RE.search(content):
         topics.append("noise")
@@ -157,7 +185,7 @@ def classify_message(text: str) -> tuple[list[str], bool, bool]:
         topics.append("late_arrival")
     if _EARLY_CHECKIN_RE.search(content):
         topics.append("early_checkin")
-    if refund_demand or ("refund" in content.lower() and not policy_only):
+    if refund_demand or ("refund" in content.lower() and not policy_only and not other_hotel_refund):
         topics.append("refund")
     if _LOST_PROPERTY_RE.search(content):
         topics.append("lost_property")

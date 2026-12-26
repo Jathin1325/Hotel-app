@@ -270,6 +270,8 @@ class Booking(BaseModel):
     arrival_min: int
     departure_min: Optional[int] = None
     step_free: bool = False
+    children: int = 0
+    has_child_from_message: bool = False
     comment: str = ""
     assigned_room: Optional[int] = None
     status: BookingStatus = BookingStatus.EXPECTED
@@ -296,6 +298,10 @@ class Booking(BaseModel):
     @property
     def needs_room(self) -> bool:
         return self.status in (BookingStatus.EXPECTED, BookingStatus.WAITING)
+
+    @property
+    def has_child(self) -> bool:
+        return self.children > 0 or self.has_child_from_message
 
     @property
     def wait_deadline(self) -> Optional[int]:
@@ -376,6 +382,25 @@ class RoomHold(BaseModel):
     must_be_clean: bool = True
     source_notice_id: str = ""
     reason: str = ""
+
+
+class FloorCapRule(BaseModel):
+    """Operational floor cap triggered by a notice (e.g. lift stops at floor 2)."""
+
+    max_floor: int
+    applies_to_children: bool = False
+    applies_to_all: bool = False
+    deadline_min: Optional[int] = None
+    end_at: Optional[int] = None
+    source_notice_id: str = ""
+    reason: str = ""
+
+    def applies_to(self, booking: Booking) -> bool:
+        if self.applies_to_all:
+            return True
+        if self.applies_to_children and booking.has_child:
+            return True
+        return False
 
 
 class SLAWarning(BaseModel):
