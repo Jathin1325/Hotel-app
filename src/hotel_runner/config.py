@@ -57,6 +57,7 @@ class RunnerConfig:
     # Operational policy
     assign_lead_minutes: int = 120
     allow_repair_while_occupied: bool = True
+    relocate_on_safety_message: bool = False
     max_cleaners: int = 2
     max_repairers: int = 1
     clean_duration_minutes: int = 30
@@ -109,6 +110,7 @@ class RunnerConfig:
             rooms_refresh_minutes=_get_int("ROOMS_REFRESH_MINUTES", 30),
             assign_lead_minutes=_get_int("ASSIGN_LEAD_MINUTES", 120),
             allow_repair_while_occupied=_get_bool("ALLOW_REPAIR_WHILE_OCCUPIED", True),
+            relocate_on_safety_message=_get_bool("RELOCATE_ON_SAFETY_MESSAGE", False),
             overrides_path=Path(os.getenv("OVERRIDES_PATH", "overrides.json")),
             control_host=os.getenv("CONTROL_HOST", "127.0.0.1").strip(),
             control_port=_get_int("CONTROL_PORT", 8765),

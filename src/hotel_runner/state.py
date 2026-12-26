@@ -23,6 +23,7 @@ from hotel_runner.models import (
     HotelEvent,
     Notice,
     Room,
+    RoomHold,
     ROOM_TYPE_RANK,
     RoomType,
     SLAWarning,
@@ -39,14 +40,30 @@ _SAFETY_QUICK_RE = re.compile(
     r"\b(?:spark|sparks|sparking|fire|smoke|gas|leak|burning|shock|electr|exposed wire|"
     r"broken glass|glass on floor|slip|slipped|fall|fell|injur|hurt|bleed|blood|"
     r"trapped|locked in|can't get out|emergency|ambulance|heart|faint|unconscious|"
-    r"threat|assault|weapon|carbon monoxide|flood(?:ing)?.*outlet|mold)\b",
+    r"threat|assault|weapon|carbon monoxide|flood(?:ing)?.*outlet|mold|"
+    r"fuego|humo|olor a quemado|chispa|vidrio roto|incendie|fumée|feuer|rauch|fuoco|fumo)\b",
     re.IGNORECASE,
 )
 
 _NOTICE_FLOOR_RE = re.compile(r"\bfloor\s*([1-4])\b", re.IGNORECASE)
-_NOTICE_ROOM_RE = re.compile(r"\broom\s*([1-4]0[1-5])\b", re.IGNORECASE)
-_NOTICE_DEADLINE_RE = re.compile(r"\b(?:by|before|deadline)\s+(\d{1,2}:\d{2})\b", re.IGNORECASE)
-_NOTICE_UNTIL_RE = re.compile(r"\buntil\s+(\d{1,2}:\d{2})\b", re.IGNORECASE)
+_NOTICE_ROOM_RE = re.compile(r"\b([1-4]0[1-5])\b", re.IGNORECASE)
+_MSG_EXPLICIT_ROOM_RE = re.compile(r"\broom\s*([1-4]0[1-5])\b", re.IGNORECASE)
+_NOTICE_DEADLINE_RE = re.compile(r"\b(?:by|before|deadline|at)\s+(\d{1,2}:\d{2}(?:\s*(?:am|pm))?)\b", re.IGNORECASE)
+_NOTICE_UNTIL_RE = re.compile(r"\buntil\s+(\d{1,2}:\d{2}(?:\s*(?:am|pm))?)\b", re.IGNORECASE)
+_NOTICE_FOR_HOURS_RE = re.compile(
+    r"\bfor\s+(one|two|three|four|\d+)\s*(hours?|hrs?|minutes?|mins?)\b",
+    re.IGNORECASE,
+)
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4}
+_REPAIRABLE_PROBLEM_RE = re.compile(
+    r"\b(?:broken|not\s+working|doesn(?:'|o)?t\s+work|stopped\s+working|won(?:'|o)?t\s+(?:turn|work|flush|lock|close|open)|"
+    r"leak(?:s|ing|y)?|dripping|no\s+hot\s+water|cold\s+water|shower|toilet|sink|drain|clogged|"
+    r"ac\b|a/c|air\s+cond|heating|heater|radiator|thermostat|light(?:s)?\s+(?:out|flicker|broken)|"
+    r"outlet|socket|plug|power\s+socket|burning\s+smell|spark|fridge|kettle|lock|door\s+jam|window\s+stuck|"
+    r"ducha|no\s+funciona|arreglar\w*|poca\s+agua|calefacci[oó]n|aire\s+acondicionado|inodoro|enchufe|"
+    r"douche|ne\s+marche\s+pas|fonctionne\s+pas|dusche|funktioniert\s+nicht|doccia|non\s+funziona)\b",
+    re.IGNORECASE,
+)
 _NOTICE_WITHIN_RE = re.compile(r"\bwithin\s+(\d{1,3})\s*(?:min|mins|minutes)\b", re.IGNORECASE)
 
 
@@ -151,6 +168,14 @@ class StateStore:
 
         self.active_clean_jobs: dict[int, StaffJob] = {}
         self.active_repair_jobs: dict[int, StaffJob] = {}
+        self.active_room_holds: dict[int, RoomHold] = {}
+        self.message_reported_broken_rooms: set[int] = set()
+        self.cleaners_blocked_until: Optional[int] = None
+        self.repairers_blocked_until: Optional[int] = None
+        self.rejected_assignments: dict[tuple[str, int], int] = {}  # (booking_id, room) -> retry_after_min
+        self.needs_rooms_refresh: bool = False
+        self.needs_bookings_refresh: bool = False
+        self._cancelled_bookings: dict[str, int] = {}  # booking_id -> cancel occurred_at
 
         self.seen_event_ids: set[str] = set()
         self.event_seq: int = 0
@@ -171,6 +196,8 @@ class StateStore:
                 if room:
                     room.cleaning_until = None
                 del self.active_clean_jobs[room_num]
+                # Force an immediate /rooms sync so we never re-clean a finished room.
+                self.needs_rooms_refresh = True
 
         for room_num, job in list(self.active_repair_jobs.items()):
             if self.hotel_time >= job.ends_at:
@@ -179,6 +206,21 @@ class StateStore:
                 if room:
                     room.repairing_until = None
                 del self.active_repair_jobs[room_num]
+                self.needs_rooms_refresh = True
+
+        # Expire completed notice room holds once the inspection/closure window ends.
+        for room_num, hold in list(self.active_room_holds.items()):
+            if self.hotel_time >= hold.end_at:
+                completed.append(f"room_hold_expired:{room_num}")
+                del self.active_room_holds[room_num]
+
+        if self.cleaners_blocked_until is not None and self.hotel_time >= self.cleaners_blocked_until:
+            self.cleaners_blocked_until = None
+        if self.repairers_blocked_until is not None and self.hotel_time >= self.repairers_blocked_until:
+            self.repairers_blocked_until = None
+        for key, retry_at in list(self.rejected_assignments.items()):
+            if self.hotel_time >= retry_at:
+                del self.rejected_assignments[key]
 
         if self.hotel_time >= HOTEL_DAY_END_MIN:
             # Let /status confirm completion, but keep UI aware we're at end-of-day.
@@ -212,6 +254,7 @@ class StateStore:
 
     def apply_rooms_snapshot(self, rows: list[dict[str, Any]]) -> None:
         self.last_rooms_refresh = self.hotel_time
+        self.needs_rooms_refresh = False
         for row in rows:
             room_num = coerce_room_number(
                 row.get("room") or row.get("room_number") or row.get("number") or row.get("id")
@@ -227,6 +270,10 @@ class StateStore:
             status_str = str(row.get("status") or "").strip().lower()
             clean = self._infer_room_clean(row, status_str, existing.clean if existing else True)
             broken = self._infer_room_broken(row, status_str, existing.broken if existing else False)
+            # Don't let a plain GET /rooms snapshot clear a message-reported broken room
+            # before a repair has actually been dispatched/completed.
+            if room_num in self.message_reported_broken_rooms:
+                broken = True
             out_of_order = bool(row.get("out_of_order")) or status_str in {"out_of_order", "closed", "ooo"}
             occupied_by = self._infer_occupant(row)
 
@@ -239,7 +286,7 @@ class StateStore:
                 cleaning_until = parse_hotel_time(row.get("cleaning_until"))
 
             repairing_until = existing.repairing_until if existing else None
-            if not broken and room_num in self.active_repair_jobs:
+            if not broken and room_num in self.active_repair_jobs and room_num not in self.message_reported_broken_rooms:
                 self._mark_repair_done(room_num)
                 repairing_until = None
             elif row.get("repairing_until") is not None:
@@ -294,10 +341,25 @@ class StateStore:
             )
 
         self._rebuild_reservations()
+        # Ground-truth sync: if the server reports room.occupied_by == booking_id,
+        # that guest is physically in-house even if no separate check_in event arrived.
+        for room in self.rooms.values():
+            if not room.occupied_by:
+                continue
+            b = self.bookings.get(room.occupied_by)
+            if b is not None and b.status in (BookingStatus.EXPECTED, BookingStatus.WAITING):
+                b.status = BookingStatus.CHECKED_IN
+                b.checked_in_at = b.checked_in_at or self.hotel_time
+                b.assigned_room = room.room
+                self.event_seq += 1
+                b.status_seq = self.event_seq
+                b.room_seq = self.event_seq
+                self.metrics.arrivals_served += 1
 
     def apply_bookings_snapshot(self, rows: list[dict[str, Any]]) -> None:
         """Reconcile a potentially stale hourly GET /bookings snapshot without clobbering events."""
         self.last_bookings_refresh = self.hotel_time
+        self.needs_bookings_refresh = False
         for row in rows:
             bid = str(row.get("booking_id") or row.get("id") or "").strip()
             if not bid:
@@ -349,6 +411,12 @@ class StateStore:
                     existing.departure_min = departure_min
                 if existing.guest_name == "Guest" and guest_name != "Guest":
                     existing.guest_name = guest_name
+                if not existing.room_type_confirmed:
+                    existing.room_type = room_type
+                    existing.room_type_confirmed = True
+                elif existing.room_type == RoomType.SINGLE and room_type != RoomType.SINGLE and not existing.raw.get("room_type"):
+                    existing.room_type = room_type
+                    existing.room_type_confirmed = True
                 if vip:
                     existing.vip = True
                 if step_free and not existing.step_free:
@@ -383,16 +451,25 @@ class StateStore:
         self.event_seq += 1
         self.metrics.events_processed += 1
 
-        event_type = str(raw_event.get("type") or raw_event.get("event_type") or raw_event.get("kind") or "unknown").strip().lower()
-        event_time = parse_hotel_time(raw_event.get("hotel_time") or raw_event.get("time") or raw_event.get("at") or raw_event.get("timestamp"))
+        raw_type = str(raw_event.get("type") or raw_event.get("event_type") or raw_event.get("kind") or "unknown").strip().lower()
+        event_type = raw_type.replace(".", "_").replace("-", "_")
+        event_time = parse_hotel_time(
+            raw_event.get("occurred_at")
+            or raw_event.get("hotel_time")
+            or raw_event.get("time")
+            or raw_event.get("at")
+            or raw_event.get("timestamp")
+        )
         if event_time is not None:
             self.advance_time(event_time)
         effective_time = event_time if event_time is not None else self.hotel_time
 
         nested = raw_event.get("data") or raw_event.get("payload")
-        data: dict[str, Any] = dict(raw_event)
         if isinstance(nested, dict):
-            data.update(nested)
+            # Keep event envelope fields (like `type: "booking.changed"`) from polluting payload fields.
+            data: dict[str, Any] = dict(nested)
+        else:
+            data = dict(raw_event)
 
         event = HotelEvent(
             event_id=event_id,
@@ -404,7 +481,7 @@ class StateStore:
         )
 
         # Lifecycle events
-        if event_type in {"day_end", "day_ended", "day_finished", "finished", "day_complete", "complete", "completed", "score", "summary"}:
+        if event_type in {"day_end", "day_ended", "day_finished", "finished", "day_complete", "day_completed", "complete", "completed", "score", "summary"}:
             self.day_finished = True
             if isinstance(data, dict) and data:
                 self.status_payload.setdefault("final_event", data)
@@ -416,7 +493,7 @@ class StateStore:
             return "notice"
 
         # Message events
-        if event_type in {"message", "guest_message", "new_message", "complaint", "inquiry"} or event_type.endswith("_message"):
+        if event_type in {"message", "message_received", "message_created", "guest_message", "new_message", "complaint", "inquiry"} or event_type.endswith("_message"):
             self._reduce_message(event)
             return "message"
         if event_type in {"message_replied", "reply", "reply_sent"}:
@@ -427,30 +504,30 @@ class StateStore:
             return "message_replied"
 
         # Booking / arrival / departure events
-        if event_type in {"booking", "booking_created", "new_booking", "booking_updated", "booking_modified"}:
+        if event_type in {"booking", "booking_created", "new_booking", "booking_updated", "booking_modified", "booking_changed"}:
             self._reduce_booking_upsert(event)
             return "booking_upsert"
         if event_type in {"booking_cancelled", "booking_canceled", "cancellation", "cancel"}:
             self._reduce_booking_status(event, BookingStatus.CANCELLED)
             return "booking_cancelled"
-        if event_type in {"assigned", "room_assigned"}:
+        if event_type in {"assigned", "room_assigned", "booking_assigned"}:
             self._reduce_assigned(event)
             return "assigned"
         if event_type in {"arrival", "guest_arrived", "guest_waiting", "arrived"}:
             self._reduce_arrival(event)
             return "arrival"
-        if event_type in {"check_in", "checkin", "checked_in", "guest_checked_in"}:
+        if event_type in {"check_in", "checkin", "checked_in", "guest_checked_in", "guest_check_in"}:
             self._reduce_check_in(event)
             return "check_in"
-        if event_type in {"check_out", "checkout", "checked_out", "departure", "guest_departed", "guest_checked_out"}:
+        if event_type in {"check_out", "checkout", "checked_out", "departure", "guest_departed", "guest_checked_out", "guest_check_out"}:
             self._reduce_check_out(event)
             return "check_out"
-        if event_type in {"guest_left", "left", "no_show", "walkout", "walked"}:
+        if event_type in {"guest_left", "left", "no_show", "guest_no_show", "walkout", "walked", "guest_walked"}:
             self._reduce_guest_left(event)
             return "guest_left"
 
         # Room cleaning & repair events
-        if event_type in {"room_dirty", "dirty", "needs_cleaning"}:
+        if event_type in {"room_dirty", "dirty", "needs_cleaning", "cleaning_needed", "cleaning_requested"}:
             self._reduce_room_dirty(event)
             return "room_dirty"
         if event_type in {"clean_started", "cleaning_started", "cleaner_dispatched"}:
@@ -458,12 +535,39 @@ class StateStore:
             if room_num is not None:
                 self.record_clean_dispatched(room_num, dispatched_by="event")
             return "clean_started"
-        if event_type in {"clean_done", "clean_complete", "clean_completed", "cleaned", "room_cleaned", "room_clean"}:
+        if event_type in {
+            "clean_done",
+            "clean_finished",
+            "clean_complete",
+            "clean_completed",
+            "cleaning_done",
+            "cleaning_finished",
+            "cleaning_complete",
+            "cleaning_completed",
+            "cleaned",
+            "room_cleaned",
+            "room_clean",
+        }:
             room_num = coerce_room_number(data.get("room") or data.get("room_number"))
             if room_num is not None:
                 self._mark_clean_done(room_num)
             return "clean_done"
-        if event_type in {"room_broken", "broken", "damage", "fault", "repair_needed", "maintenance_needed", "problem", "issue"}:
+        if event_type in {
+            "room_broken",
+            "broken",
+            "damage",
+            "room_damaged",
+            "fault",
+            "room_fault",
+            "room_problem",
+            "room_issue",
+            "issue_reported",
+            "repair_needed",
+            "repair_requested",
+            "maintenance_needed",
+            "problem",
+            "issue",
+        }:
             self._reduce_room_broken(event)
             return "room_broken"
         if event_type in {"repair_started", "repair_dispatched", "maintenance_started"}:
@@ -471,12 +575,23 @@ class StateStore:
             if room_num is not None:
                 self.record_repair_dispatched(room_num, dispatched_by="event")
             return "repair_started"
-        if event_type in {"repair_done", "repair_complete", "repair_completed", "repaired", "room_repaired", "room_fixed", "fixed"}:
+        if event_type in {
+            "repair_done",
+            "repair_finished",
+            "repair_complete",
+            "repair_completed",
+            "maintenance_done",
+            "maintenance_finished",
+            "repaired",
+            "room_repaired",
+            "room_fixed",
+            "fixed",
+        }:
             room_num = coerce_room_number(data.get("room") or data.get("room_number"))
             if room_num is not None:
                 self._mark_repair_done(room_num)
             return "repair_done"
-        if event_type in {"room_updated", "room_status"}:
+        if event_type in {"room_updated", "room_status", "room_changed"}:
             self.apply_rooms_snapshot([data])
             return "room_updated"
 
@@ -518,6 +633,8 @@ class StateStore:
                     booking.move_reasons.append(reason)
                 if booking.is_active_in_house:
                     self.metrics.in_house_moves_made += 1
+                    # Sync /rooms next tick so the vacated room's dirty status is caught immediately.
+                    self.needs_rooms_refresh = True
                 old_room = self.rooms.get(prev_room)
                 if old_room and old_room.reserved_by == booking_id:
                     old_room.reserved_by = None
@@ -745,17 +862,23 @@ class StateStore:
         room_type_raw = d.get("room_type") or d.get("type") or d.get("requested_type")
         room_num = coerce_room_number(d.get("room") or d.get("assigned_room"))
 
+        # Guard against out-of-order booking.created arriving after booking.cancelled.
+        is_cancelled = bid in self._cancelled_bookings and (
+            (event.hotel_time or self.hotel_time) <= self._cancelled_bookings[bid]
+        )
+
         if existing is None:
             self.bookings[bid] = Booking(
                 booking_id=bid,
                 guest_name=str(d.get("guest_name") or d.get("guest") or d.get("name") or "Guest"),
                 room_type=normalize_room_type(room_type_raw) if room_type_raw else RoomType.SINGLE,
+                room_type_confirmed=bool(room_type_raw),
                 arrival_min=arrival if arrival is not None else (event.hotel_time or self.hotel_time),
                 departure_min=departure,
                 step_free=step_free,
                 comment=comment,
                 assigned_room=room_num,
-                status=_normalize_booking_status(d.get("status")) or BookingStatus.EXPECTED,
+                status=BookingStatus.CANCELLED if is_cancelled else (_normalize_booking_status(d.get("status")) or BookingStatus.EXPECTED),
                 vip=_truthy(d.get("vip")),
                 constraints=constraints,
                 comment_seq=event.seq or self.event_seq,
@@ -766,6 +889,7 @@ class StateStore:
         else:
             if room_type_raw:
                 existing.room_type = normalize_room_type(room_type_raw)
+                existing.room_type_confirmed = True
             if arrival is not None:
                 existing.arrival_min = arrival
             if departure is not None:
@@ -776,11 +900,11 @@ class StateStore:
                 existing.comment = comment
                 existing.constraints = constraints
                 existing.comment_seq = event.seq or self.event_seq
-            if room_num is not None:
+            if room_num is not None and not is_cancelled:
                 existing.assigned_room = room_num
                 existing.room_seq = event.seq or self.event_seq
             st = _normalize_booking_status(d.get("status"))
-            if st is not None:
+            if st is not None and not (existing.status == BookingStatus.CANCELLED and is_cancelled):
                 existing.status = st
                 existing.status_seq = event.seq or self.event_seq
             if _truthy(d.get("vip")):
@@ -791,6 +915,11 @@ class StateStore:
         bid = str(event.payload.get("booking_id") or event.payload.get("id") or "").strip()
         if not bid:
             return
+        if status == BookingStatus.CANCELLED:
+            self._cancelled_bookings[bid] = max(
+                self._cancelled_bookings.get(bid, -1),
+                event.hotel_time or self.hotel_time,
+            )
         booking = self.bookings.get(bid)
         if booking:
             if booking.assigned_room is not None:
@@ -822,6 +951,8 @@ class StateStore:
         if booking is None and bid:
             self._reduce_booking_upsert(event)
             booking = self.bookings.get(bid)
+            # Refresh /bookings promptly so we pick up true room_type, step_free, and comments.
+            self.needs_bookings_refresh = True
         if booking:
             if booking.status in (BookingStatus.EXPECTED, BookingStatus.WAITING):
                 booking.status = BookingStatus.WAITING
@@ -837,6 +968,8 @@ class StateStore:
         if booking is None and bid:
             self._reduce_booking_upsert(event)
             booking = self.bookings.get(bid)
+            # Refresh /bookings promptly so we pick up true room_type, step_free, and comments.
+            self.needs_bookings_refresh = True
         if booking:
             booking.status = BookingStatus.CHECKED_IN
             booking.checked_in_at = t
@@ -941,6 +1074,7 @@ class StateStore:
         room.broken_safety = False
         room.repairing_until = None
         self.active_repair_jobs.pop(room_num, None)
+        self.message_reported_broken_rooms.discard(room_num)
         self.metrics.repairs_completed += 1
 
     def _reduce_message(self, event: HotelEvent) -> None:
@@ -951,13 +1085,35 @@ class StateStore:
         text = str(d.get("text") or d.get("message") or d.get("body") or "").strip()
         bid = str(d.get("booking_id") or "").strip() or None
         room_num = coerce_room_number(d.get("room") or d.get("room_number"))
-        if room_num is None and bid and bid in self.bookings:
-            room_num = self.bookings[bid].assigned_room
+        # Prefer an explicit "room XXX" mentioned in the message text over the sender's assigned room.
+        if room_num is None:
+            explicit_match = _MSG_EXPLICIT_ROOM_RE.search(text)
+            if explicit_match:
+                room_num = int(explicit_match.group(1))
+        # Otherwise resolve the sender's room from booking or occupancy.
+        if room_num is None and bid:
+            if bid in self.bookings and self.bookings[bid].assigned_room is not None:
+                room_num = self.bookings[bid].assigned_room
+            else:
+                for rm in self.rooms.values():
+                    if rm.occupied_by == bid:
+                        room_num = rm.room
+                        break
         t = event.hotel_time or self.hotel_time
         safety_risk = bool(_SAFETY_QUICK_RE.search(text)) or _truthy(d.get("safety"))
         sla_deadline = parse_hotel_time(d.get("deadline") or d.get("sla_deadline"))
         if sla_deadline is None:
             sla_deadline = t + (SAFETY_MESSAGE_SLA_MIN if safety_risk else MESSAGE_SLA_MIN)
+
+        # Auto-flag broken rooms reported via guest messages so repairs get dispatched within 2h!
+        if room_num is not None and (safety_risk or _REPAIRABLE_PROBLEM_RE.search(text)):
+            room = self._ensure_room(room_num)
+            room.broken = True
+            room.broken_since = room.broken_since or t
+            room.broken_reason = text[:60]
+            self.message_reported_broken_rooms.add(room_num)
+            if safety_risk:
+                room.broken_safety = True
 
         # Reflect early check-in / late arrival hints immediately in booking metadata.
         lower = text.lower()
@@ -1023,6 +1179,65 @@ class StateStore:
             raw=event.raw,
         )
         self.metrics.notices_received += 1
+        self._register_room_holds_from_notice(nid, text, t, deadline)
+
+    def _register_room_holds_from_notice(
+        self,
+        notice_id: str,
+        text: str,
+        received_at: int,
+        deadline: Optional[int],
+    ) -> None:
+        """Automatically create enforceable RoomHolds for inspection/closure notices."""
+        lower = text.lower()
+        requires_empty = any(
+            kw in lower
+            for kw in (
+                "must be empty",
+                "empty and clean",
+                "stay that way",
+                "need to be moved",
+                "guests in those rooms",
+                "vacate",
+                "inspector",
+                "closed",
+                "out of order",
+                "shutoff",
+            )
+        )
+        if not requires_empty:
+            return
+
+        must_be_clean = any(kw in lower for kw in ("clean", "spotless", "inspector", "inspection"))
+        start_at = deadline if deadline is not None else received_at
+        duration_min = 60
+        dm = _NOTICE_FOR_HOURS_RE.search(text)
+        if dm:
+            raw_num = dm.group(1).lower()
+            qty = _NUMBER_WORDS.get(raw_num, int(raw_num) if raw_num.isdigit() else 1)
+            unit = dm.group(2).lower()
+            duration_min = qty * 60 if unit.startswith("h") else qty
+        end_at = start_at + duration_min
+
+        target_rooms: set[int] = set()
+        for rm in _NOTICE_ROOM_RE.finditer(text):
+            target_rooms.add(int(rm.group(1)))
+        if not target_rooms:
+            for fl_m in _NOTICE_FLOOR_RE.finditer(text):
+                fl = int(fl_m.group(1))
+                for slot in range(1, 6):
+                    target_rooms.add(fl * 100 + slot)
+
+        for room_num in sorted(target_rooms):
+            self.active_room_holds[room_num] = RoomHold(
+                room=room_num,
+                start_at=start_at,
+                end_at=end_at,
+                must_be_empty=True,
+                must_be_clean=must_be_clean,
+                source_notice_id=notice_id,
+                reason=text[:80],
+            )
 
     @staticmethod
     def _extract_notice_suggestions(text: str) -> list[str]:
@@ -1035,7 +1250,21 @@ class StateStore:
             suggestions.append("Run: hotelctl set-cleaners 1")
         for rm in _NOTICE_ROOM_RE.finditer(text):
             room_num = rm.group(1)
-            if any(w in lower for w in ("closed", "block", "out of order", "broken", "leak", "maintenance", "paint")):
+            if any(
+                w in lower
+                for w in (
+                    "closed",
+                    "block",
+                    "out of order",
+                    "broken",
+                    "leak",
+                    "maintenance",
+                    "paint",
+                    "empty",
+                    "inspector",
+                    "need to be moved",
+                )
+            ):
                 suggestions.append(f"Run: hotelctl block-room {room_num}")
         for fl in _NOTICE_FLOOR_RE.finditer(text):
             fl_num = fl.group(1)

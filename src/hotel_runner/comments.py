@@ -46,20 +46,52 @@ _ONLY_ROOM_RE = re.compile(r"\b(?:only|must be|specifically)\s+room\s*([1-4]0[1-
 _STEP_FREE_RE = re.compile(
     r"\b(?:step[\s-]?free|wheelchair|no stairs|cannot do stairs|can't do stairs|"
     r"cant do stairs|mobility|crutches|walker|accessible|disabled|bad knee|bad knees|"
-    r"elderly.*stairs|stairs.*difficult|broken leg|sprained ankle|stroller)\b",
+    r"elderly.*stairs|stairs.*difficult|broken leg|sprained ankle|stroller|pushchair|buggy|"
+    r"zimmer\s+im\s+erdgeschoss|silla\s+de\s+ruedas|fauteuil\s+roulant|sedia\s+a\s+rotelle)\b",
     re.IGNORECASE,
 )
 
 _HIGH_FLOOR_RE = re.compile(r"\b(?:high(?:er)?\s+floor|upper\s+floor|top\s+floor|penthouse|far from street)\b", re.IGNORECASE)
 _LOW_FLOOR_RE = re.compile(r"\b(?:low(?:er)?\s+floor|bottom\s+floor|ground\s+floor)\b", re.IGNORECASE)
-_QUIET_RE = re.compile(r"\b(?:quiet|peaceful|silent|light sleeper|noise[\s-]?sensitive|away from noise|no noise|calm)\b", re.IGNORECASE)
+_QUIET_RE = re.compile(
+    r"\b(?:quiet|peaceful|silent|light sleeper|noise[\s-]?sensitive|away from noise|no noise|calm|"
+    r"street noise|noise keeps (?:me|us)|keeps (?:me|us) awake)\b",
+    re.IGNORECASE,
+)
+_FLOOR_OR_HIGHER_RE = re.compile(
+    r"\b(?:floor\s*([1-4])|([1-4])(?:st|nd|rd|th)\s+floor|(ground|first|second|third|fourth)\s+floor)\s+or\s+(?:higher|above|up)\b",
+    re.IGNORECASE,
+)
+_FLOOR_OR_LOWER_RE = re.compile(
+    r"\b(?:floor\s*([1-4])|([1-4])(?:st|nd|rd|th)\s+floor|(ground|first|second|third|fourth)\s+floor)\s+or\s+(?:lower|below|down)\b",
+    re.IGNORECASE,
+)
 _NEAR_ELEV_RE = re.compile(r"\b(?:near|close to|next to|by)\s+(?:the\s+)?(?:elevator|lift)\b", re.IGNORECASE)
 _AWAY_ELEV_RE = re.compile(r"\b(?:away from|far from|not near|avoid)\s+(?:the\s+)?(?:elevator|lift)\b", re.IGNORECASE)
 _VIEW_RE = re.compile(r"\b(?:nice view|good view|view|scenic|balcony|city view)\b", re.IGNORECASE)
 _FAMILY_HINT_RE = re.compile(r"\b(?:crib|cot|baby|toddler|infant|extra bed|rollaway|child|children|kids|family)\b", re.IGNORECASE)
-_HIGHER_THAN_RE = re.compile(r"\b(?:above|higher than)\s+(?:the\s+)?(?:floor\s*(\d)|(\d)(?:st|nd|rd|th)\s+floor|ground floor)\b", re.IGNORECASE)
-_LOWER_THAN_RE = re.compile(r"\b(?:below|lower than)\s+(?:the\s+)?(?:floor\s*(\d)|(\d)(?:st|nd|rd|th)\s+floor)\b", re.IGNORECASE)
-_HARD_INTENT_RE = re.compile(r"\b(?:must|need|require|required|cannot|can't|cant|only|strictly|allergic|medical|no\s+stairs|essential)\b", re.IGNORECASE)
+_UPGRADE_REQUIRED_RE = re.compile(
+    r"\b(?:bigger\s+(?:bed|room)|larger\s+(?:bed|room)|more\s+space|upgrade\s+(?:me|us|my\s+room|to)|"
+    r"is\s+joining\s+(?:me|us)|are\s+joining\s+(?:me|us)|extra\s+(?:guest|person|adult)|"
+    r"(?:one|two)\s+more\s+(?:person|people|guest|guests)|bigger\s+than\s+i\s+booked)\b",
+    re.IGNORECASE,
+)
+_HIGHER_THAN_RE = re.compile(
+    r"\b(?:above|higher than)\s+(?:the\s+)?(?:floor\s*(\d)|(\d)(?:st|nd|rd|th)\s+floor|(ground|first|second|third|fourth)\s+floor)\b",
+    re.IGNORECASE,
+)
+_LOWER_THAN_RE = re.compile(
+    r"\b(?:below|lower than|nothing\s+above|no\s+higher\s+than|not\s+above|max(?:imum)?|at\s+most)\s+"
+    r"(?:the\s+)?(?:floor\s*(\d)|(\d)(?:st|nd|rd|th)\s+floor|(ground|first|second|third|fourth|top)\s+floor)\b",
+    re.IGNORECASE,
+)
+_NO_LOWER_THAN_RE = re.compile(
+    r"\b(?:nothing\s+below|no\s+lower\s+than|not\s+below|at\s+least|min(?:imum)?)\s+"
+    r"(?:the\s+)?(?:floor\s*(\d)|(\d)(?:st|nd|rd|th)\s+floor|(ground|first|second|third|fourth|top)\s+floor)\b",
+    re.IGNORECASE,
+)
+_HEIGHTS_FEAR_RE = re.compile(r"\b(?:scared\s+of\s+heights|afraid\s+of\s+heights|fear\s+of\s+heights|vertigo|acrophobia)\b", re.IGNORECASE)
+_HARD_INTENT_RE = re.compile(r"\b(?:must|need|require|required|cannot|can't|cant|only|strictly|allergic|medical|no\s+stairs|essential|nothing\s+above|nothing\s+below|no\s+higher|no\s+lower)\b", re.IGNORECASE)
 
 
 def _match_to_floor(groups: tuple[str | None, ...]) -> int | None:
@@ -99,7 +131,11 @@ def parse_booking_comment(comment: str) -> CommentConstraints:
             matched_any = True
 
     # "above floor N" / "below floor N"
+    lower_spans = [m.span() for m in _LOWER_THAN_RE.finditer(text)]
     for match in _HIGHER_THAN_RE.finditer(text):
+        # Never treat "nothing above the second floor" / "not above floor 2" as "above floor 2"!
+        if any(start <= match.start() < end for start, end in lower_spans):
+            continue
         fl = _match_to_floor(match.groups())
         if fl is None and "ground" in match.group(0).lower():
             fl = 1
@@ -109,14 +145,60 @@ def parse_booking_comment(comment: str) -> CommentConstraints:
 
     for match in _LOWER_THAN_RE.finditer(text):
         fl = _match_to_floor(match.groups())
-        if fl is not None and fl > 1:
+        if fl is None:
+            continue
+        matched_any = True
+        phrase = match.group(0).lower()
+        # "nothing above the second floor" / "no higher than floor 2" is inclusive (max_floor = 2).
+        # "below floor 3" / "lower than floor 3" is exclusive (max_floor = 2).
+        if any(k in phrase for k in ("nothing above", "no higher", "not above", "max", "at most")):
+            constraints.max_floor = min(constraints.max_floor or 4, fl)
+        elif fl > 1:
             constraints.max_floor = min(constraints.max_floor or 4, fl - 1)
+        constraints.prefers_low_floor = True
+
+    for match in _NO_LOWER_THAN_RE.finditer(text):
+        fl = _match_to_floor(match.groups())
+        if fl is not None:
+            constraints.min_floor = max(constraints.min_floor or 1, fl)
+            constraints.prefers_high_floor = True
             matched_any = True
 
-    # Specific floor mentions (skip substrings already handled as "avoid").
-    avoid_spans = [m.span() for m in _AVOID_FLOOR_RE.finditer(text)]
+    if _HEIGHTS_FEAR_RE.search(text):
+        constraints.prefers_low_floor = True
+        if constraints.max_floor is None and constraints.required_floor is None:
+            constraints.max_floor = 2
+        matched_any = True
+
+    for match in _FLOOR_OR_HIGHER_RE.finditer(text):
+        fl = _match_to_floor(match.groups())
+        if fl is not None:
+            constraints.min_floor = max(constraints.min_floor or 1, fl)
+            constraints.prefers_high_floor = True
+            matched_any = True
+
+    for match in _FLOOR_OR_LOWER_RE.finditer(text):
+        fl = _match_to_floor(match.groups())
+        if fl is not None:
+            constraints.max_floor = min(constraints.max_floor or 4, fl)
+            constraints.prefers_low_floor = True
+            matched_any = True
+
+    # Specific floor mentions (skip substrings already handled as avoid or range constraints).
+    skip_spans = [
+        m.span()
+        for rx in (
+            _AVOID_FLOOR_RE,
+            _HIGHER_THAN_RE,
+            _LOWER_THAN_RE,
+            _NO_LOWER_THAN_RE,
+            _FLOOR_OR_HIGHER_RE,
+            _FLOOR_OR_LOWER_RE,
+        )
+        for m in rx.finditer(text)
+    ]
     for match in _REQUIRE_FLOOR_RE.finditer(text):
-        if any(start <= match.start() < end for start, end in avoid_spans):
+        if any(start <= match.start() < end for start, end in skip_spans):
             continue
         fl = _match_to_floor(match.groups())
         if fl is None:
@@ -177,6 +259,10 @@ def parse_booking_comment(comment: str) -> CommentConstraints:
         matched_any = True
     if _FAMILY_HINT_RE.search(text):
         constraints.prefers_family_upgrade = True
+        matched_any = True
+    if _UPGRADE_REQUIRED_RE.search(text):
+        constraints.requires_upgrade = True
+        constraints.min_upgrade_steps = max(constraints.min_upgrade_steps, 1)
         matched_any = True
 
     # Surface unrecognized comments so operators can inspect subtle edge cases mid-day.

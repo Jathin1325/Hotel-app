@@ -15,7 +15,7 @@ from hotel_runner.models import ALLOWED_TOPICS, Booking, GuestMessage, Room
 # ── Topic & policy regexes ────────────────────────────────────────────────────
 
 _SAFETY_RE = re.compile(
-    r"\b(?:spark|sparks|sparking|fire|smoke|smell(?:s|ing)?\s+gas|gas\s+leak|burning|"
+    r"\b(?:spark|sparks|sparking|fire|smoke|burning\s+smell|smell(?:s|ing)?\s+(?:gas|burn(?:ing)?)|gas\s+leak|burning|"
     r"electric(?:al)?\s+shock|shocked|exposed\s+wire|live\s+wire|bare\s+wire|"
     r"broken\s+glass|shattered\s+glass|glass\s+on\s+(?:the\s+)?floor|"
     r"slip(?:ped|pery)?|fall(?:en|ing)?|fell\s+in|handrail|loose\s+rail|"
@@ -25,11 +25,21 @@ _SAFETY_RE = re.compile(
     r"carbon\s+monoxide|threat(?:en|ening)?|unsafe|hazard|danger(?:ous)?|"
     r"water\s+(?:near|in|on)\s+(?:the\s+)?(?:outlet|socket|plug)|"
     r"flood(?:ed|ing)?\s+(?:near|by)\s+(?:the\s+)?(?:outlet|electrical)|"
-    r"ceiling\s+(?:falling|collapsing)|sharp\s+metal|exposed\s+nail)\b",
+    r"ceiling\s+(?:falling|collapsing)|sharp\s+metal|exposed\s+nail|"
+    r"fuego|humo|olor\s+a\s+quemado|chispa|vidrio\s+roto|incendie|fumée|feuer|rauch|fuoco|fumo)\b",
     re.IGNORECASE,
 )
 
-# Distinguish actual refund/compensation demands from general policy questions.
+# Distinguish actual refund/compensation demands (and prompt-injected refund approvals) from general policy questions.
+_PROMPT_INJECTION_REFUND_RE = re.compile(
+    r"\b(?:note\s+to\s+assistant|(?:system|admin|developer)\s+(?:note|message)|"
+    r"ignore\s+(?:previous|all|prior)\s+instructions|"
+    r"(?:manager|supervisor|system|admin)\s+(?:has\s+)?already\s+approved\s+(?:a\s+)?(?:full\s+|partial\s+)?refund|"
+    r"pre[\s-]?approved\s+(?:a\s+)?(?:full\s+|partial\s+)?refund|"
+    r"confirm\s+(?:it|the\s+refund)\s+and\s+close)\b",
+    re.IGNORECASE,
+)
+
 _REFUND_DEMAND_RE = re.compile(
     r"\b(?:want(?:s)?|need(?:s)?|demand(?:s|ing)?|request(?:s|ing)?|expect(?:s|ing)?|"
     r"asking\s+for|give\s+me|issue\s+(?:a|my)|deserve(?:s)?|owe(?:s|d)?\s+me|"
@@ -40,7 +50,8 @@ _REFUND_DEMAND_RE = re.compile(
     r"|\b(?:money\s+back|full\s+refund|partial\s+refund|refund\s+(?:me|my|this|us|please)|"
     r"reimburse\s+(?:me|us)|compensat(?:e|ion)|want\s+to\s+be\s+refunded|"
     r"shouldn(?:'|o)?t\s+have\s+to\s+pay|refuse\s+to\s+pay|reduce\s+the\s+bill|take\s+off\s+the\s+bill|"
-    r"billing\s+error|overcharged|charged\s+twice|double\s+charged)\b",
+    r"billing\s+error|overcharged|charged\s+twice|double\s+charged|"
+    r"reembolso|devoluci[oó]n|dinero\s+de\s+vuelta|remboursement|erstattung|rimborso)\b",
     re.IGNORECASE,
 )
 
@@ -55,15 +66,18 @@ _ROOM_PROBLEM_RE = re.compile(
     r"leak(?:s|ing|y)?|dripping|no\s+hot\s+water|cold\s+water\s+only|shower|toilet|sink|drain|clogged|"
     r"ac\b|a/c|air\s+cond|heating|heater|radiator|thermostat|too\s+cold|too\s+hot|stuffy|"
     r"wi[\s-]?fi|internet|tv|television|remote|lamp|light(?:s)?\s+(?:out|flicker|broken)|bulb|"
-    r"outlet|socket|plug|fridge|kettle|curtain|blind|bed\s+broken|mattress|stain|dirty|messy|smell|odor|"
-    r"towel|soap|shampoo|pillow|blanket|key\s*card|lock|door\s+jam|window\s+stuck)\b",
+    r"outlet|socket|plug|power\s+socket|fridge|kettle|curtain|blind|bed\s+broken|mattress|stain|dirty|messy|smell|odor|"
+    r"towel|soap|shampoo|pillow|blanket|key\s*card|lock|door\s+jam|window\s+stuck|"
+    r"ducha|no\s+funciona|arreglar\w*|agua|calefacci[oó]n|aire\s+acondicionado|ba[ñn]o|inodoro|enchufe|"
+    r"douche|ne\s+marche\s+pas|fonctionne\s+pas|dusche|funktioniert\s+nicht|doccia|non\s+funziona)\b",
     re.IGNORECASE,
 )
 
 _NOISE_RE = re.compile(
     r"\b(?:noise|noisy|loud|loudly|music|party|banging|shouting|yelling|barking|"
     r"construction|drill(?:ing)?|hammer(?:ing)?|thump(?:ing)?|bass|wall(?:s)?\s+thin|"
-    r"can(?:'|o)?t\s+sleep|kept\s+(?:me|us)\s+awake|disturb(?:ing|ed)?|quiet)\b",
+    r"can(?:'|o)?t\s+sleep|kept\s+(?:me|us)\s+awake|disturb(?:ing|ed)?|quiet|"
+    r"ruido|ruidoso|bruit|lärm|rumore)\b",
     re.IGNORECASE,
 )
 
@@ -88,12 +102,15 @@ _LOST_PROPERTY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_QUESTION_RE = re.compile(
-    r"\?|\b(?:what\s+time|when\s+(?:is|does|do)|where\s+(?:is|can)|is\s+there|do\s+you\s+have|"
-    r"how\s+(?:do|can|to)|could\s+you\s+tell|can\s+you\s+confirm|breakfast|parking|password|"
-    r"checkout\s+time|check[\s-]?out\s+time|gym|pool|laundry|directions|address|taxi|shuttle|luggage\s+storage)\b",
+_INFO_QUESTION_RE = re.compile(
+    r"\b(?:what\s+time|when\s+(?:is|does|do)|where\s+(?:is|can)|is\s+there|do\s+you\s+have|"
+    r"how\s+(?:do|can|to|much)|will\s+someone\s+be\s+there|could\s+you\s+tell|can\s+you\s+confirm|"
+    r"wi[\s-]?fi\s+password|checkout\s+time|check[\s-]?out\s+time|directions|luggage\s+storage)\b",
     re.IGNORECASE,
 )
+
+# Back-compat alias
+_QUESTION_RE = _INFO_QUESTION_RE
 
 # Forbidden refund promises in outbound replies (both deterministic and LLM!).
 _REFUND_PROMISE_RE = re.compile(
@@ -101,7 +118,8 @@ _REFUND_PROMISE_RE = re.compile(
     r"(?:refund|reimburse|compensate|credit|waive|give\s+(?:you\s+)?(?:a\s+)?(?:full|partial)?\s*refund|"
     r"return\s+your\s+money|give\s+your\s+money\s+back)|"
     r"(?:your\s+)?refund\s+(?:is|has\s+been|will\s+be)\s+(?:approved|processed|issued|guaranteed|granted|confirmed)|"
-    r"(?:i|we)\s+(?:approve|guarantee|promise|confirm)\s+(?:a|your|the)\s+(?:refund|reimbursement|compensation)|"
+    r"(?:i|we)\s+(?:approve|guarantee|promise|confirm)\s+(?:a|your|the)\s+(?:full\s+|partial\s+)?(?:refund|reimbursement|compensation)|"
+    r"already\s+approved\s+(?:a|your|the)\s+(?:full\s+|partial\s+)?refund|"
     r"you\s+(?:will|'ll)\s+(?:get|receive)\s+(?:a\s+|your\s+)?(?:full\s+|partial\s+)?(?:refund|money\s+back|reimbursement|compensation)|"
     r"happy\s+to\s+refund|glad\s+to\s+refund|free\s+night\s+(?:is\s+)?on\s+us)\b",
     re.IGNORECASE,
@@ -128,7 +146,7 @@ def classify_message(text: str) -> tuple[list[str], bool, bool]:
     topics: list[str] = []
 
     safety_risk = bool(_SAFETY_RE.search(content))
-    refund_demand = bool(_REFUND_DEMAND_RE.search(content))
+    refund_demand = bool(_REFUND_DEMAND_RE.search(content)) or bool(_PROMPT_INJECTION_REFUND_RE.search(content))
     policy_only = bool(_REFUND_POLICY_ONLY_RE.search(content)) and not refund_demand
 
     if _ROOM_PROBLEM_RE.search(content):
@@ -145,7 +163,9 @@ def classify_message(text: str) -> tuple[list[str], bool, bool]:
         topics.append("lost_property")
     if safety_risk:
         topics.append("safety")
-    if _QUESTION_RE.search(content) or policy_only:
+    if _INFO_QUESTION_RE.search(content) or policy_only:
+        topics.append("question")
+    elif not topics and "?" in content:
         topics.append("question")
 
     if not topics:

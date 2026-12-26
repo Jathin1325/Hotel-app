@@ -283,8 +283,91 @@ class HotelApiClient:
         return self._unwrap_list(res, ("rooms", "data", "items"))
 
     def get_bookings(self) -> list[dict[str, Any]]:
-        res = self._request("GET", "/bookings")
-        return self._unwrap_list(res, ("bookings", "data", "items"))
+        collected: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        cursor: Optional[str | int] = None
+        page_num = 1
+        max_pages = 20
+        while page_num <= max_pages:
+            if cursor is not None and str(cursor) != "":
+                params: Optional[dict[str, Any]] = {"after": cursor}
+            elif page_num > 1:
+                params = {"page": page_num}
+            else:
+                params = None
+            res = self._request("GET", "/bookings", params=params)
+            if isinstance(res, dict):
+                meta = {
+                    k: v
+                    for k, v in res.items()
+                    if not isinstance(v, list)
+                }
+                list_summary = {
+                    k: len(v)
+                    for k, v in res.items()
+                    if isinstance(v, list)
+                }
+                self._log(
+                    "bookings_raw_meta",
+                    message=f"GET /bookings keys={list(res.keys())} page={page_num}",
+                    data={"meta": meta, "list_lengths": list_summary},
+                )
+                # Merge ALL list values containing booking-like dicts (e.g. bookings, expected, arrivals, upcoming).
+                found_any_list = False
+                for key in ("bookings", "expected", "arrivals", "upcoming", "in_house", "departures", "data", "items"):
+                    val = res.get(key)
+                    if isinstance(val, list):
+                        found_any_list = True
+                        for item in val:
+                            if isinstance(item, dict):
+                                bid = str(item.get("booking_id") or item.get("id") or "")
+                                if bid and bid in seen_ids:
+                                    continue
+                                if bid:
+                                    seen_ids.add(bid)
+                                collected.append(item)
+                if not found_any_list:
+                    for val in res.values():
+                        if isinstance(val, list) and any(
+                            isinstance(x, dict) and ("booking_id" in x or "room_type" in x) for x in val
+                        ):
+                            for item in val:
+                                if isinstance(item, dict):
+                                    bid = str(item.get("booking_id") or item.get("id") or "")
+                                    if bid and bid in seen_ids:
+                                        continue
+                                    if bid:
+                                        seen_ids.add(bid)
+                                    collected.append(item)
+
+                # Page-number pagination (e.g. Azzurro: {"page": 1, "pages": 3, "bookings": [...]}).
+                raw_page = res.get("page")
+                raw_pages = res.get("pages") or res.get("total_pages")
+                if isinstance(raw_page, int) and isinstance(raw_pages, int) and raw_page < raw_pages:
+                    page_num = raw_page + 1
+                    continue
+
+                # Cursor pagination fallback.
+                next_cursor = res.get("next_cursor") or res.get("cursor")
+                has_more = bool(res.get("has_more"))
+                if has_more and next_cursor is not None and next_cursor != cursor:
+                    cursor = next_cursor
+                    page_num += 1
+                    continue
+                break
+            elif isinstance(res, list):
+                for item in res:
+                    if isinstance(item, dict):
+                        bid = str(item.get("booking_id") or item.get("id") or "")
+                        if bid and bid in seen_ids:
+                            continue
+                        if bid:
+                            seen_ids.add(bid)
+                        collected.append(item)
+                break
+            else:
+                break
+        return collected
 
     def get_events(self, after: str | int | None = None) -> EventsPage:
         params: dict[str, Any] = {}

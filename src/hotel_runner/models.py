@@ -36,7 +36,8 @@ ALLOWED_TOPICS: tuple[str, ...] = (
 
 TOPIC_SET = frozenset(ALLOWED_TOPICS)
 
-_TIME_RE = re.compile(r"(?:^|[T\s])(\d{1,2}):(\d{2})(?::(\d{2}))?")
+_TIME_RE = re.compile(r"(?:^|[T\s])(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?\b", re.IGNORECASE)
+_HOUR_AMPM_RE = re.compile(r"(?:^|[\s,])(\d{1,2})\s*(am|pm)\b", re.IGNORECASE)
 
 
 class RoomType(str, Enum):
@@ -129,8 +130,23 @@ def parse_hotel_time(value: Any) -> Optional[int]:
         if match:
             hour = int(match.group(1))
             minute = int(match.group(2))
+            ampm = (match.group(4) or "").lower()
+            if ampm == "pm" and hour < 12:
+                hour += 12
+            elif ampm == "am" and hour == 12:
+                hour = 0
             if 0 <= hour <= 47 and 0 <= minute <= 59:
                 return hour * 60 + minute
+        hm = _HOUR_AMPM_RE.search(text)
+        if hm:
+            hour = int(hm.group(1))
+            ampm = hm.group(2).lower()
+            if 1 <= hour <= 12:
+                if ampm == "pm" and hour < 12:
+                    hour += 12
+                elif ampm == "am" and hour == 12:
+                    hour = 0
+                return hour * 60
     return None
 
 
@@ -239,6 +255,8 @@ class CommentConstraints(BaseModel):
     prefers_away_from_elevator: bool = False
     prefers_view: bool = False
     prefers_family_upgrade: bool = False
+    requires_upgrade: bool = False
+    min_upgrade_steps: int = 0
     unparsed_warnings: list[str] = Field(default_factory=list)
 
 
@@ -248,6 +266,7 @@ class Booking(BaseModel):
     booking_id: str
     guest_name: str = "Guest"
     room_type: RoomType
+    room_type_confirmed: bool = True
     arrival_min: int
     departure_min: Optional[int] = None
     step_free: bool = False
@@ -345,6 +364,18 @@ class StaffJob(BaseModel):
     ends_at: int
     reason: str = ""
     dispatched_by: str = "auto"
+
+
+class RoomHold(BaseModel):
+    """Temporary room reservation/block triggered by a notice (e.g. safety inspection)."""
+
+    room: int
+    start_at: int
+    end_at: int
+    must_be_empty: bool = True
+    must_be_clean: bool = True
+    source_notice_id: str = ""
+    reason: str = ""
 
 
 class SLAWarning(BaseModel):

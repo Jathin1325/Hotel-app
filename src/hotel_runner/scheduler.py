@@ -209,13 +209,18 @@ def is_room_hard_suitable(
     if not is_room_size_suitable(booking.room_type, room.room_type):
         return False, f"downgrade forbidden ({room.room_type.value} < {booking.room_type.value})"
 
+    c = _effective_constraints(booking, overrides)
+    if c.requires_upgrade:
+        min_rank = min(3, ROOM_TYPE_RANK[booking.room_type] + max(1, c.min_upgrade_steps))
+        if ROOM_TYPE_RANK[room.room_type] < min_rank:
+            return False, f"comment requires larger room than {booking.room_type.value}"
+
     if _effective_step_free(booking, overrides) and room.floor != 1:
         return False, "step_free guest must be on floor 1"
 
     if not overrides.elevator_working and room.floor > 1 and _effective_step_free(booking, overrides):
         return False, "elevator out of service"
 
-    c = _effective_constraints(booking, overrides)
     if c.required_floor is not None and room.floor != c.required_floor:
         return False, f"comment requires floor {c.required_floor}"
     if c.min_floor is not None and room.floor < c.min_floor:
@@ -245,13 +250,28 @@ def score_assignment_cost(
     attrs = _room_attrs(room, overrides)
 
     # 1. Capacity hierarchy: exact fit preferred over upgrades (never downgrade).
-    rank_diff = ROOM_TYPE_RANK[room.room_type] - ROOM_TYPE_RANK[booking.room_type]
-    if c.prefers_family_upgrade and room.room_type == RoomType.FAMILY:
-        cost -= 30
-    elif rank_diff == 1:
-        cost += 40
-    elif rank_diff == 2:
-        cost += 110 if future_family_exists else 80
+    # For an unconfirmed booking (missing from both /bookings and booking.created),
+    # bias TOWARD larger rooms (family > double > single) so we never accidentally downgrade!
+    if not booking.room_type_confirmed:
+        if room.room_type == RoomType.FAMILY:
+            cost -= 80
+        elif room.room_type == RoomType.DOUBLE:
+            cost -= 30
+        else:
+            cost += 120
+    elif c.requires_upgrade:
+        # Prefer the smallest upgraded room (e.g. single -> double over family) to save family rooms.
+        target_rank = min(3, ROOM_TYPE_RANK[booking.room_type] + max(1, c.min_upgrade_steps))
+        extra = ROOM_TYPE_RANK[room.room_type] - target_rank
+        cost += extra * 40
+    else:
+        rank_diff = ROOM_TYPE_RANK[room.room_type] - ROOM_TYPE_RANK[booking.room_type]
+        if c.prefers_family_upgrade and room.room_type == RoomType.FAMILY:
+            cost -= 30
+        elif rank_diff == 1:
+            cost += 40
+        elif rank_diff == 2:
+            cost += 110 if future_family_exists else 80
 
     # 2. Preserve scarce floor-1 accessible rooms for step_free guests.
     if room.floor == 1 and not step_free and c.required_floor != 1 and not c.prefers_low_floor:
@@ -345,11 +365,13 @@ class HotelScheduler:
         max_cleaners: int = CLEANER_COUNT,
         max_repairers: int = REPAIRER_COUNT,
         allow_repair_while_occupied: bool = True,
+        relocate_on_safety_message: bool = False,
     ) -> None:
         self.assign_lead_minutes = assign_lead_minutes
         self.max_cleaners = max_cleaners
         self.max_repairers = max_repairers
         self.allow_repair_while_occupied = allow_repair_while_occupied
+        self.relocate_on_safety_message = relocate_on_safety_message
 
     def plan(self, store: StateStore, overrides: OverridesConfig) -> SchedulePlan:
         plan = SchedulePlan()
@@ -428,20 +450,31 @@ class HotelScheduler:
             reserved_rooms.add(target_room_num)
             handled_bookings.add(bid)
 
-        # Pass B: Lock in-house (staying) guests; only move them if room is critically uninhabitable.
+        # Pass B: Lock in-house (staying) guests; only move them if room is critically uninhabitable
+    # OR an active notice requires that room to be empty (e.g. safety inspection).
+        # Also treat a booking as in-house if its assigned room reports occupied_by == booking_id.
         in_house_emergencies: list[Booking] = []
         for b in store.bookings.values():
-            if b.booking_id in handled_bookings or not b.is_active_in_house:
+            if b.booking_id in handled_bookings:
+                continue
+            assigned_room_obj = store.rooms.get(b.assigned_room) if b.assigned_room is not None else None
+            physically_occupied_by_b = (
+                assigned_room_obj is not None and assigned_room_obj.occupied_by == b.booking_id
+            )
+            if not (b.is_active_in_house or physically_occupied_by_b):
                 continue
             if b.assigned_room is None:
                 in_house_emergencies.append(b)
                 continue
-            room = store.rooms.get(b.assigned_room)
+            room = assigned_room_obj
             if room is None:
                 continue
+            hold = store.active_room_holds.get(room.room)
+            hold_requires_vacate = hold is not None and hold.must_be_empty and now < hold.end_at
             must_relocate = (
-                (room.broken and room.broken_safety)
+                (self.relocate_on_safety_message and room.broken and room.broken_safety)
                 or room.out_of_order
+                or hold_requires_vacate
                 or room.room in overrides.out_of_order_rooms
                 or room.floor in overrides.blocked_floors
                 or (b.step_free and room.floor != 1)
@@ -449,8 +482,13 @@ class HotelScheduler:
             )
             if must_relocate:
                 in_house_emergencies.append(b)
+                reason_txt = (
+                    f"notice requires room {room.room} empty"
+                    if hold_requires_vacate
+                    else "unsuitable/unsafe room"
+                )
                 plan.warnings.append(
-                    f"In-house guest {b.booking_id} in room {room.room} requires relocation (unsuitable/unsafe room)"
+                    f"In-house guest {b.booking_id} in room {room.room} requires relocation ({reason_txt})"
                 )
             else:
                 reserved_rooms.add(room.room)
@@ -463,8 +501,13 @@ class HotelScheduler:
                 continue
             if b.assigned_room is not None:
                 room = store.rooms.get(b.assigned_room)
+                hold = store.active_room_holds.get(b.assigned_room)
+                if hold is not None and hold.must_be_empty and now < hold.end_at:
+                    # Must vacate pre-assigned guest from held room too.
+                    solver_bookings.append(b)
+                    continue
                 if room is not None and room.room not in reserved_rooms:
-                    ok, _ = is_room_hard_suitable(b, room, overrides)
+                    ok, _ = is_room_hard_suitable(b, room, overrides, allow_occupied_by_same=True)
                     if ok:
                         reserved_rooms.add(room.room)
                         handled_bookings.add(b.booking_id)
@@ -482,6 +525,7 @@ class HotelScheduler:
             and r.room not in overrides.blocked_rooms
             and r.room not in overrides.out_of_order_rooms
             and r.floor not in overrides.blocked_floors
+            and not (r.room in store.active_room_holds and now < store.active_room_holds[r.room].end_at)
         ]
 
         if not candidate_rooms:
@@ -498,6 +542,9 @@ class HotelScheduler:
         for b in solver_bookings:
             row: list[Optional[int]] = []
             for r in candidate_rooms:
+                if (b.booking_id, r.room) in store.rejected_assignments:
+                    row.append(None)
+                    continue
                 ok, _ = is_room_hard_suitable(b, r, overrides, allow_occupied_by_same=b.is_active_in_house)
                 if not ok:
                     row.append(None)
@@ -515,6 +562,17 @@ class HotelScheduler:
             penalties.append(30000 if b.is_active_in_house else _unassigned_penalty(b, now, overrides))
 
         matched = _min_cost_assignment(solver_bookings, candidate_rooms, cost_matrix, penalties)
+
+        for b_idx, b in enumerate(solver_bookings):
+            if b_idx not in matched and (b.status == BookingStatus.WAITING or b.is_active_in_house):
+                reasons = [
+                    f"{r.room}:{'rejected_409' if (b.booking_id, r.room) in store.rejected_assignments else is_room_hard_suitable(b, r, overrides, allow_occupied_by_same=b.is_active_in_house)[1]}"
+                    for r in candidate_rooms
+                ]
+                plan.warnings.append(
+                    f"Unmatched waiting/in-house {b.booking_id} ({b.room_type.value}, comment={b.comment!r}): "
+                    + ", ".join(reasons)
+                )
 
         for b_idx, r_idx in matched.items():
             b = solver_bookings[b_idx]
@@ -534,7 +592,11 @@ class HotelScheduler:
             is_move = b.assigned_room is not None and b.assigned_room != r.room
             reasons: list[str] = []
             if b.is_active_in_house:
-                reasons.append("emergency relocation from unsafe/unsuitable room")
+                prev_hold = store.active_room_holds.get(b.assigned_room) if b.assigned_room is not None else None
+                if prev_hold is not None and prev_hold.must_be_empty and now < prev_hold.end_at:
+                    reasons.append(f"notice relocation (room {b.assigned_room} held until {prev_hold.end_at // 60:02d}:{prev_hold.end_at % 60:02d})")
+                else:
+                    reasons.append("emergency relocation from unsafe/unsuitable room")
             elif b.status == BookingStatus.WAITING:
                 reasons.append("guest waiting at desk")
             elif b.early_checkin_requested:
@@ -565,11 +627,12 @@ class HotelScheduler:
         max_cleaners: int,
         plan: SchedulePlan,
     ) -> None:
+        now = store.hotel_time
+        if store.cleaners_blocked_until is not None and now < store.cleaners_blocked_until:
+            return
         free_slots = max(0, max_cleaners - len(store.active_clean_jobs))
         if free_slots == 0:
             return
-
-        now = store.hotel_time
         waiting_needs_floor1 = any(
             b.needs_room and _effective_step_free(b, overrides) and b.assigned_room is None
             for b in store.bookings.values()
@@ -613,6 +676,10 @@ class HotelScheduler:
             if is_forced:
                 priority -= 1000
                 reason_parts.insert(0, "operator force_clean")
+            hold = store.active_room_holds.get(room.room)
+            if hold is not None and hold.must_be_clean and now < hold.end_at:
+                priority -= 500
+                reason_parts.insert(0, f"NOTICE clean by {hold.start_at // 60:02d}:{hold.start_at % 60:02d}")
             if room.floor == 1 and waiting_needs_floor1:
                 priority -= 120
                 reason_parts.append("needed for step_free")
@@ -646,11 +713,12 @@ class HotelScheduler:
         max_repairers: int,
         plan: SchedulePlan,
     ) -> None:
+        now = store.hotel_time
+        if store.repairers_blocked_until is not None and now < store.repairers_blocked_until:
+            return
         free_slots = max(0, max_repairers - len(store.active_repair_jobs))
         if free_slots == 0:
             return
-
-        now = store.hotel_time
         force_set = set(overrides.force_repair_rooms)
         ooo_set = set(overrides.out_of_order_rooms)
         candidates: list[DispatchDecision] = []
@@ -679,6 +747,10 @@ class HotelScheduler:
             if is_forced:
                 priority -= 1000
                 parts.insert(0, "operator force_repair")
+            hold = store.active_room_holds.get(room.room)
+            if hold is not None and now < hold.end_at:
+                priority -= 350
+                parts.insert(0, f"NOTICE room hold by {hold.start_at // 60:02d}:{hold.start_at % 60:02d}")
             if room.broken_safety:
                 priority -= 500
                 parts.insert(0, "SAFETY hazard")

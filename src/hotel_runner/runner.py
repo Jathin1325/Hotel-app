@@ -16,7 +16,7 @@ from hotel_runner.config import RunnerConfig
 from hotel_runner.control_server import ControlServer
 from hotel_runner.dashboard import print_plain_tick, render_dashboard
 from hotel_runner.logging_io import JsonlLogger
-from hotel_runner.models import ControlCommand, GuestMessage, format_hotel_time
+from hotel_runner.models import ControlCommand, GuestMessage, format_hotel_time, parse_hotel_time
 from hotel_runner.overrides import OverridesManager
 from hotel_runner.replies import ReplyDrafter, build_reply_drafter
 from hotel_runner.reporter import build_summary, write_summary_reports
@@ -55,6 +55,7 @@ class HotelRunner:
             max_cleaners=config.max_cleaners,
             max_repairers=config.max_repairers,
             allow_repair_while_occupied=config.allow_repair_while_occupied,
+            relocate_on_safety_message=config.relocate_on_safety_message,
         )
         self.reply_drafter = reply_drafter or build_reply_drafter(config)
         self.overrides_mgr = overrides_manager or OverridesManager(config.overrides_path)
@@ -111,12 +112,24 @@ class HotelRunner:
             data={"run_id": self.run_id, "overrides_path": str(self.config.overrides_path)},
         )
         if self.control_server is not None:
-            self.control_server.start()
-            self.logger.log(
-                "control_server",
-                hotel_time=self.store.hotel_time,
-                message=f"Control API listening on http://{self.config.control_host}:{self.control_server.bound_port}",
-            )
+            try:
+                self.control_server.start()
+                self.logger.log(
+                    "control_server",
+                    hotel_time=self.store.hotel_time,
+                    message=f"Control API listening on http://{self.config.control_host}:{self.control_server.bound_port}",
+                )
+            except OSError as exc:
+                self.logger.log(
+                    "control_server",
+                    hotel_time=self.store.hotel_time,
+                    level="WARNING",
+                    message=(
+                        f"Could not bind control API on {self.config.control_host}:{self.config.control_port} "
+                        f"({exc}); continuing with overrides.json hot-reload only"
+                    ),
+                )
+                self.control_server = None
 
         status = self.client.get_status()
         self.store.apply_status(status)
@@ -154,18 +167,60 @@ class HotelRunner:
         self.store.apply_status(status)
         self._poll_events()
 
-        # 4. Periodic snapshot refreshes (/bookings is only hourly & stale-safe).
+        # 4. Periodic snapshot refreshes (and immediate /rooms sync when a clean/repair timer elapsed).
         if (
-            self.store.last_rooms_refresh is None
+            self.store.needs_rooms_refresh
+            or self.store.last_rooms_refresh is None
             or self.store.hotel_time - self.store.last_rooms_refresh >= self.config.rooms_refresh_minutes
         ):
-            self.store.apply_rooms_snapshot(self.client.get_rooms())
+            rooms_rows = self.client.get_rooms()
+            self.store.apply_rooms_snapshot(rooms_rows)
+            self.logger.log(
+                "rooms_snapshot",
+                hotel_time=self.store.hotel_time,
+                message=f"refreshed {len(rooms_rows)} rooms",
+                data={
+                    "rooms": [
+                        {
+                            "room": rm.room,
+                            "type": rm.room_type.value,
+                            "clean": rm.clean,
+                            "broken": rm.broken,
+                            "ooo": rm.out_of_order,
+                            "occ": rm.occupied_by,
+                        }
+                        for rm in sorted(self.store.rooms.values(), key=lambda x: x.room)
+                    ]
+                },
+            )
 
         if (
-            self.store.last_bookings_refresh is None
+            self.store.needs_bookings_refresh
+            or self.store.last_bookings_refresh is None
             or self.store.hotel_time - self.store.last_bookings_refresh >= self.config.bookings_refresh_minutes
         ):
-            self.store.apply_bookings_snapshot(self.client.get_bookings())
+            bookings_rows = self.client.get_bookings()
+            self.store.apply_bookings_snapshot(bookings_rows)
+            self.logger.log(
+                "bookings_snapshot",
+                hotel_time=self.store.hotel_time,
+                message=f"refreshed {len(bookings_rows)} bookings",
+                data={
+                    "bookings": [
+                        {
+                            "booking_id": r.get("booking_id") or r.get("id"),
+                            "guest": r.get("guest") or r.get("guest_name"),
+                            "room_type": r.get("room_type") or r.get("type"),
+                            "step_free": r.get("step_free"),
+                            "arrival": r.get("arrival") or r.get("arrival_time"),
+                            "room": r.get("room") or r.get("assigned_room"),
+                            "status": r.get("status"),
+                            "comment": r.get("comment"),
+                        }
+                        for r in bookings_rows
+                    ]
+                },
+            )
 
         if self.store.day_finished:
             return
@@ -381,6 +436,10 @@ class HotelRunner:
             self.client.assign(booking_id, room)
         except HotelApiError as exc:
             self.store.metrics.action_errors += 1
+            if exc.status_code == 409:
+                # Cool down rejected (booking, room) pairs and sync /rooms to avoid 409 storms.
+                self.store.rejected_assignments[(booking_id, room)] = self.store.hotel_time + 15
+                self.store.needs_rooms_refresh = True
             self.logger.log(
                 "error",
                 hotel_time=self.store.hotel_time,
@@ -412,6 +471,10 @@ class HotelRunner:
             self.client.clean(room)
         except HotelApiError as exc:
             self.store.metrics.action_errors += 1
+            if exc.status_code == 409 and "until" in str(exc).lower():
+                until = parse_hotel_time(str(exc))
+                if until is not None:
+                    self.store.cleaners_blocked_until = until
             self.logger.log(
                 "error",
                 hotel_time=self.store.hotel_time,
@@ -434,6 +497,21 @@ class HotelRunner:
             self.client.repair(room)
         except HotelApiError as exc:
             self.store.metrics.action_errors += 1
+            if exc.status_code == 409 and "until" in str(exc).lower():
+                until = parse_hotel_time(str(exc))
+                if until is not None:
+                    self.store.repairers_blocked_until = until
+            elif exc.status_code in (400, 404, 409, 422) and any(
+                phrase in str(exc).lower()
+                for phrase in ("not broken", "nothing to repair", "no repair needed", "no active issue", "already fixed")
+            ):
+                # Server confirmed nothing is broken in this room; clear message-inferred flag.
+                self.store.message_reported_broken_rooms.discard(room)
+                rm = self.store.rooms.get(room)
+                if rm:
+                    rm.broken = False
+                    rm.broken_safety = False
+                    rm.broken_since = None
             self.logger.log(
                 "error",
                 hotel_time=self.store.hotel_time,
@@ -469,6 +547,12 @@ class HotelRunner:
             if exc.status_code == 409 or "already" in str(exc).lower():
                 if msg:
                     msg.replied = True
+                self.logger.log(
+                    "action",
+                    hotel_time=self.store.hotel_time,
+                    message=f"reply {message_id} (confirmed already replied via 409)",
+                    data={"message_id": message_id, "topics": topics, "escalate": escalate, "source": dispatched_by},
+                )
                 return True
             self.store.metrics.action_errors += 1
             self.logger.log(
